@@ -7,9 +7,11 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
+    "test": "node --test",
     "build:linux": "electron-builder --linux",
     "build:appimage": "electron-builder --linux AppImage",
-    "build:deb": "electron-builder --linux deb"
+    "build:deb": "electron-builder --linux deb",
+    "patch:lazy-assets": "node tools/patch-lazy-assets.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

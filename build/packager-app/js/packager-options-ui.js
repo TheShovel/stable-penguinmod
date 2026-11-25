@@ -9046,8 +9046,19 @@ cd "$(dirname "$0")"
         };
         ${isZip ? `
         let zip;
-        // Allow zip to be GC'd after project loads
-        vm.runtime.on('PROJECT_LOADED', () => (zip = null));
+        // Allow zip to be GC'd after project loads. When assets are deferred
+        // (lazy loading is active) the zip IS the asset source, so it has to
+        // stay reachable until the last deferred asset is read. The packaged
+        // runtime decides that: it clears the archive once nothing is left to
+        // load, or immediately when lazy loading is not in use.
+        vm.runtime.on('PROJECT_LOADED', () => {
+          const lazy = vm.runtime.lazyAssets;
+          if (lazy && typeof lazy.retainSource === 'function') {
+            lazy.retainSource(() => (zip = null));
+            return;
+          }
+          zip = null;
+        });
         const findFileInZip = (path) => zip.file(path) || zip.file(new RegExp("^([^/]*/)?" + path + "$"))[0];
         storage.addHelper({
           load: (assetType, assetId, dataFormat) => {

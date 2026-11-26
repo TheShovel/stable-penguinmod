@@ -15,33 +15,21 @@
     changeHandler: null,
     vm: null,
     predictions: true,
-    issues: [],
-    runtimeIssues: [],
     lastEditedId: null,
     prediction: null,
     predictionModel: null,
     predictionTimer: null,
     predictionHideTimer: null,
-    hatOpcodes: new Set(),
-    hatShapeCache: new Map(),
+    // Cache of block shapes used by prediction's connection check. The
+    // analyzer's hat probing (hatOpcodes / hatShapeCache / hatDefinitionCount)
+    // went with the check system.
     connectionCache: new Map(),
     probeWorkspace: null,
-    hatDefinitionCount: -1,
-    analysisTimer: null,
     toastTimer: null,
-    perf: null,
-    lastRuntimeToast: 0,
     observer: null,
   };
 
   let root;
-  let issueLayer;
-  let note;
-  let noteHead;
-  let noteBody;
-  let noteBlockId;
-  let noteHideTimer;
-  let notePinned = false;
   let trackingHandle = null;
   let predictionEl;
   let predLabel;
@@ -49,7 +37,24 @@
   let toast;
   let toastText;
   let toastAction;
-  let issueBadges = new Map();
+
+  // This module hooks methods and events that belong to scratch-blocks and the
+  // VM (workspace change listeners, viewport methods, VM events, timers). Any
+  // exception thrown from those call sites propagates into Scratch's own code
+  // and can break panning, script execution or the React tree. Run every such
+  // callback through this so a bug in the assistant can never take the editor
+  // down with it.
+  function guarded(fn) {
+    return function () {
+      try {
+        return fn.apply(this, arguments);
+      } catch (error) {
+        // Deliberately swallowed: the assistant is an accessory, the editor is
+        // not. Failing loudly here would be worse than the original bug.
+        return undefined;
+      }
+    };
+  }
 
   function getWorkspace() {
     try {
@@ -69,11 +74,6 @@
     root = document.createElement("div");
     root.id = "penguin-ai-root";
     root.innerHTML = `
-      <div id="penguin-ai-issues" aria-live="polite"></div>
-      <div id="penguin-ai-note" role="status" hidden>
-        <div class="pai-note-head"><span class="pai-note-dot"></span><span class="pai-note-meta"></span></div>
-        <div class="pai-note-body"></div>
-      </div>
       <div id="penguin-ai-prediction" role="button" tabindex="0" hidden title="Accept with Tab">
         <span class="pai-pred-label">Next</span>
         <span class="pai-pred-text"></span>
@@ -86,10 +86,6 @@
     `;
     document.body.appendChild(root);
 
-    issueLayer = document.getElementById("penguin-ai-issues");
-    note = document.getElementById("penguin-ai-note");
-    noteHead = note.querySelector(".pai-note-meta");
-    noteBody = note.querySelector(".pai-note-body");
     predictionEl = document.getElementById("penguin-ai-prediction");
     predLabel = predictionEl.querySelector(".pai-pred-label");
     predText = predictionEl.querySelector(".pai-pred-text");
@@ -97,8 +93,6 @@
     toastText = toast.querySelector(".pai-toast-text");
     toastAction = toast.querySelector(".pai-toast-action");
 
-    note.addEventListener("pointerenter", cancelHideNote);
-    note.addEventListener("pointerleave", scheduleHideNote);
     predictionEl.addEventListener("click", acceptPrediction);
     predictionEl.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
@@ -107,27 +101,19 @@
       }
     });
 
-    document.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("pointerup", onPointerUp, true);
-    window.addEventListener("resize", layout);
-    const reposition = () => {
-      positionPrediction();
-      positionIssueBadges();
-      positionNote();
-    };
-    window.addEventListener("scroll", reposition, true);
-    document.addEventListener("wheel", reposition, true);
-
-    renderIssues();
+    document.addEventListener("keydown", guarded(onKeyDown), true);
+    document.addEventListener("pointerdown", guarded(onPointerDown), true);
+    document.addEventListener("pointerup", guarded(onPointerUp), true);
+    window.addEventListener("resize", guarded(layout));
+    // Panning the workspace fires `wheel` dozens of times per gesture and each
+    // scroll tick can fire too. Repositioning used to run synchronously on
+    // every one of those events, and each pass calls getBoundingClientRect per
+    // marker - a forced layout per event. Coalesce into one pass per frame.
+    window.addEventListener("scroll", onViewportMoved, true);
+    document.addEventListener("wheel", onViewportMoved, true);
   }
 
   function onKeyDown(event) {
-    if (event.key === "Escape" && note && !note.hidden) {
-      event.preventDefault();
-      hideNote();
-      return;
-    }
     if (event.key === "Tab" && state.prediction && !isTypingTarget(event.target)) {
       event.preventDefault();
       event.stopPropagation();
@@ -140,7 +126,6 @@
     if (event.target.closest && event.target.closest(".blocklyWorkspace")) {
       hidePrediction();
     }
-    hideNote();
   }
 
   function onPointerUp(event) {
@@ -151,7 +136,7 @@
         event.target.closest(".blocklyFlyout") ||
         event.target.closest(".blocklyToolboxDiv"))
     ) {
-      setTimeout(() => schedulePrediction(250), 0);
+      setTimeout(guarded(() => schedulePrediction(250)), 0);
     }
   }
 
@@ -175,7 +160,7 @@
       }
     }
     state.workspaceAttached = true;
-    state.changeHandler = onWorkspaceChange;
+    state.changeHandler = guarded(onWorkspaceChange);
     workspace.addChangeListener(state.changeHandler);
     // This build does not emit a viewport-change event when the user pans or
     // zooms, so wrap the workspace methods that implement it. The GUI itself
@@ -185,7 +170,7 @@
     try {
       if (state.observer) state.observer.disconnect();
       if (window.ResizeObserver) {
-        state.observer = new ResizeObserver(() => layout());
+        state.observer = new ResizeObserver(guarded(() => layout()));
         state.observer.observe(workspace.getParentSvg());
       }
     } catch (error) {
@@ -201,7 +186,12 @@
       if (original.__penguinAiWrapped) return;
       const wrapped = function (...args) {
         const result = original.apply(this, args);
-        onViewportMoved();
+        // Never let overlay bookkeeping break the pan itself.
+        try {
+          onViewportMoved();
+        } catch (error) {
+          // ignore
+        }
         return result;
       };
       wrapped.__penguinAiWrapped = true;
@@ -212,12 +202,20 @@
       wrap("translate");
       wrap("zoom");
       wrap("scroll");
+      // Zoom controls and some code paths call setScale directly rather than
+      // zoom(), which is what would otherwise leave the counter-scaled markers
+      // at a stale size after a zoom.
+      wrap("setScale");
       const scrollbar = workspace.scrollbar;
       if (scrollbar && typeof scrollbar.set === "function" && !scrollbar.set.__penguinAiWrapped) {
         const originalSet = scrollbar.set.bind(scrollbar);
         const wrappedSet = function (...args) {
           const result = originalSet(...args);
-          onViewportMoved();
+          try {
+            onViewportMoved();
+          } catch (error) {
+            // ignore
+          }
           return result;
         };
         wrappedSet.__penguinAiWrapped = true;
@@ -228,10 +226,11 @@
     }
   }
 
-  // Called for every pan/zoom step. Positions are recomputed at most once per
-  // animation frame, so dragging stays smooth even with many markers.
+  // Called for every pan/zoom step. The only overlay left is the prediction
+  // chip, which is fixed-positioned HTML and so has to be repositioned; the
+  // work is coalesced to one pass per animation frame.
   function onViewportMoved() {
-    if (!issueBadges.size && !(note && !note.hidden) && !state.prediction) return;
+    if (!state.prediction) return;
     ensureTracking();
   }
 
@@ -247,44 +246,39 @@
     if (event.type === "delete" && event.blockId === state.lastEditedId) {
       state.lastEditedId = null;
     }
+    // `move` fires continuously while a block is dragged. Treat it like a
+    // viewport change: nothing structural happened, so the model stays valid
+    // and only the overlay position needs refreshing.
     const passive =
       event.type === "ui" ||
       event.type === "viewport_change" ||
+      event.type === "move" ||
       event.element === "selected";
-    if (!passive) {
-      state.predictionModel = null;
-      if (
-        event.type === "create" ||
-        event.type === "change" ||
-        event.type === "delete"
-      ) {
-        scheduleAnalysis();
-      }
-    }
+    if (!passive) state.predictionModel = null;
     schedulePrediction(passive ? 120 : 280);
-    layout();
-    if (event.type !== "ui") {
-      positionPrediction();
-      positionIssueBadges();
+    syncWorkspace();
+    onViewportMoved();
+  }
+
+  // The Blocks component disposes and recreates its workspace when the
+  // Code/Costumes/Sounds tab changes, which also drops the pan hooks. This is
+  // cheap enough to run on every event; measuring is not, so it is separated.
+  function syncWorkspace() {
+    const workspace = state.workspace;
+    const live = getWorkspace();
+    if (live && live !== workspace) {
+      state.workspace = live;
+      attachWorkspace(live);
+      return live;
     }
+    return workspace || live;
   }
 
   function layout() {
     if (!root) return;
-    let workspace = state.workspace;
-    // The Blocks component disposes and recreates its workspace when the
-    // Code/Costumes/Sounds tab changes, which also drops the pan hooks. Prefer
-    // the live workspace and re-attach when it has been replaced.
-    const live = getWorkspace();
-    if (live && live !== workspace) {
-      workspace = live;
-      state.workspace = workspace;
-      attachWorkspace(workspace);
-    }
-    workspace = workspace || getWorkspace();
+    const workspace = syncWorkspace();
     if (!workspace) {
       hidePrediction();
-      hideNote();
       return;
     }
     let rect;
@@ -295,17 +289,14 @@
     }
     if (!rect || rect.width < 100 || rect.height < 100) {
       hidePrediction();
-      hideNote();
       return;
     }
     if (toast) {
       toast.style.left = `${Math.round(rect.left + rect.width / 2)}px`;
       toast.style.top = `${Math.round(rect.bottom - 52)}px`;
     }
-    if (state.prediction) positionPrediction();
-    positionIssueBadges();
-    if (note && !note.hidden) positionNote();
-    if (issueBadges.size || (note && !note.hidden) || state.prediction) {
+    if (state.prediction) {
+      positionPrediction();
       ensureTracking();
     }
   }
@@ -564,7 +555,7 @@
 
   function schedulePrediction(delay) {
     clearTimeout(state.predictionTimer);
-    state.predictionTimer = setTimeout(updatePrediction, delay || 450);
+    state.predictionTimer = setTimeout(guarded(updatePrediction), delay || 450);
   }
 
   function updatePrediction() {
@@ -692,6 +683,17 @@
     predictionEl.style.top = `${Math.round(top)}px`;
   }
 
+  // Repositions the prediction chip at most once per animation frame. Panning
+  // fires far more often than the browser paints, and each pass measures the
+  // block and the workspace.
+  function ensureTracking() {
+    if (trackingHandle !== null) return;
+    trackingHandle = requestAnimationFrame(guarded(() => {
+      trackingHandle = null;
+      if (state.prediction) positionPrediction();
+    }));
+  }
+
   function disposeBlocks(workspace, ids) {
     const blocks = [];
     ids.forEach((id) => {
@@ -782,516 +784,16 @@
     if (inserted.select) inserted.select();
     state.lastEditedId = inserted.id;
     state.predictionModel = null;
-    showToast(`Added ${Core.labelPrediction(current.spec)}`, "Undo", () => {
-      disposeBlocks(workspace, [inserted.id]);
-      showToast("Removed the predicted block");
-      state.predictionModel = null;
-      scheduleAnalysis(200);
-    });
-    scheduleAnalysis(250);
+    showToast(
+      `Added ${Core.labelPrediction(current.spec)}`,
+      "Undo",
+      guarded(() => {
+        disposeBlocks(workspace, [inserted.id]);
+        showToast("Removed the predicted block");
+        state.predictionModel = null;
+      })
+    );
     schedulePrediction(500);
-  }
-
-  function scheduleAnalysis(delay) {
-    clearTimeout(state.analysisTimer);
-    state.analysisTimer = setTimeout(runAnalysis, delay || 250);
-  }
-
-  function probeHatShape(opcode) {
-    const runtime = state.vm && state.vm.runtime;
-    if (runtime && typeof runtime.getIsHat === "function") {
-      try {
-        if (runtime.getIsHat(opcode)) return true;
-      } catch (error) {
-        // fall through to definition sniffing
-      }
-    }
-    const definitions = window.ScratchBlocks && window.ScratchBlocks.Blocks;
-    const definition = definitions && definitions[opcode];
-    if (definition && typeof definition.init === "function") {
-      return /shape_hat/.test(String(definition.init));
-    }
-    return false;
-  }
-
-  function topOpcodeSet() {
-    const opcodes = new Set();
-    const targets = (state.vm && state.vm.runtime && state.vm.runtime.targets) || [];
-    targets.forEach((target) => {
-      const blocks = target && target.blocks;
-      if (!blocks) return;
-      let scriptIds = [];
-      if (blocks.getScripts) {
-        scriptIds = blocks.getScripts();
-      } else if (blocks._blocks) {
-        scriptIds = Object.keys(blocks._blocks).filter(
-          (id) => blocks._blocks[id] && blocks._blocks[id].topLevel
-        );
-      }
-      scriptIds.forEach((id) => {
-        const block = blocks._blocks && blocks._blocks[id];
-        if (block && !block.shadow && block.opcode) opcodes.add(block.opcode);
-      });
-    });
-    return opcodes;
-  }
-
-  function hatInfo() {
-    const definitions = window.ScratchBlocks && window.ScratchBlocks.Blocks;
-    if (definitions) {
-      const types = Object.keys(definitions);
-      if (types.length !== state.hatDefinitionCount) {
-        state.hatDefinitionCount = types.length;
-        state.hatShapeCache.clear();
-        state.connectionCache.clear();
-        state.hatOpcodes.clear();
-      }
-    }
-    topOpcodeSet().forEach((opcode) => {
-      if (state.hatOpcodes.has(opcode)) return;
-      let hat = state.hatShapeCache.get(opcode);
-      if (hat === undefined) {
-        hat = probeHatShape(opcode);
-        state.hatShapeCache.set(opcode, hat);
-      }
-      if (hat) state.hatOpcodes.add(opcode);
-    });
-    return { hatBlockIds: null, hatOpcodes: state.hatOpcodes };
-  }
-
-  function runAnalysis() {
-    if (!state.vm) return;
-    let result;
-    try {
-      result = Core.analyzeProject(state.vm, hatInfo());
-    } catch (error) {
-      result = { issues: [] };
-    }
-    state.issues = (result && result.issues) || [];
-    renderIssues();
-  }
-
-  function allIssues() {
-    return state.runtimeIssues.concat(state.issues).sort((a, b) => {
-      const rank = { error: 0, warning: 1, info: 2 };
-      return (rank[a.severity] || 3) - (rank[b.severity] || 3);
-    });
-  }
-
-  function highestSeverity(group) {
-    if (group.some((issue) => issue.severity === "error")) return "error";
-    if (group.some((issue) => issue.severity === "warning")) return "warning";
-    return "info";
-  }
-
-  function renderIssues() {
-    if (!issueLayer) return;
-    const previous = noteBlockId;
-    issueLayer.textContent = "";
-    issueBadges = new Map();
-    const groups = new Map();
-    const editingId =
-      state.vm && state.vm.editingTarget && state.vm.editingTarget.id;
-    allIssues().forEach((issue) => {
-      if (!issue.blockId) return;
-      if (editingId && issue.targetId && issue.targetId !== editingId) return;
-      if (!groups.has(issue.blockId)) groups.set(issue.blockId, []);
-      groups.get(issue.blockId).push(issue);
-    });
-    groups.forEach((group, blockId) => {
-      const severity = highestSeverity(group);
-      const badge = document.createElement("button");
-      badge.type = "button";
-      badge.className = "pai-block-issue";
-      badge.dataset.severity = severity;
-      badge.textContent = severity === "info" ? "i" : "!";
-      badge.setAttribute(
-        "aria-label",
-        group.map((issue) => issue.message).join(" ")
-      );
-      badge.addEventListener("pointerenter", () => showNote(group, badge));
-      badge.addEventListener("pointerleave", scheduleHideNote);
-      badge.addEventListener("focus", () => showNote(group, badge));
-      badge.addEventListener("blur", scheduleHideNote);
-      badge.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        showNote(group, badge);
-        revealIssue(group[0]);
-      });
-      issueLayer.appendChild(badge);
-      issueBadges.set(blockId, badge);
-    });
-    positionIssueBadges();
-    if (issueBadges.size) ensureTracking();
-    if (note && !note.hidden && previous && groups.has(previous)) {
-      if (!notePinned) showNote(groups.get(previous), issueBadges.get(previous));
-    } else if (note && !note.hidden) {
-      hideNote();
-    }
-  }
-
-  function positionIssueBadges() {
-    if (!issueLayer) return;
-    const workspace = state.workspace;
-    if (!workspace) {
-      issueBadges.forEach((badge) => {
-        badge.hidden = true;
-      });
-      return;
-    }
-    let workspaceRect;
-    try {
-      workspaceRect = workspace.getParentSvg().getBoundingClientRect();
-    } catch (error) {
-      workspaceRect = null;
-    }
-    if (!workspaceRect || workspaceRect.width < 2) {
-      issueBadges.forEach((badge) => {
-        badge.hidden = true;
-      });
-      return;
-    }
-    issueBadges.forEach((badge, blockId) => {
-      const block = workspace.getBlockById(blockId);
-      if (!block || !block.getSvgRoot || block.workspace !== workspace) {
-        badge.hidden = true;
-        return;
-      }
-      let rect;
-      try {
-        rect = block.getSvgRoot().getBoundingClientRect();
-      } catch (error) {
-        rect = null;
-      }
-      if (
-        !rect ||
-        rect.width < 2 ||
-        rect.bottom < workspaceRect.top ||
-        rect.top > workspaceRect.bottom ||
-        rect.right < workspaceRect.left ||
-        rect.left > workspaceRect.right
-      ) {
-        badge.hidden = true;
-        return;
-      }
-      badge.hidden = false;
-      const left = `${Math.round(
-        Math.min(
-          workspaceRect.right - 22,
-          Math.max(workspaceRect.left + 4, rect.right + 4)
-        )
-      )}px`;
-      const top = `${Math.round(
-        Math.max(
-          workspaceRect.top + 4,
-          Math.min(workspaceRect.bottom - 22, rect.top + rect.height / 2 - 9)
-        )
-      )}px`;
-      if (badge.style.left !== left) badge.style.left = left;
-      if (badge.style.top !== top) badge.style.top = top;
-    });
-  }
-
-  function showNote(group, badge) {
-    if (!note || !badge || !group || !group.length) return;
-    cancelHideNote();
-    const first = group[0];
-    notePinned = false;
-    noteBlockId = first.blockId;
-    note.dataset.severity = highestSeverity(group);
-    const meta = [first.targetName || "Project"];
-    if (first.label) meta.push(first.label);
-    noteHead.textContent = meta.join(" · ");
-    noteBody.textContent = "";
-    group.slice(0, 5).forEach((issue) => {
-      const row = document.createElement("div");
-      row.className = "pai-note-msg";
-      row.dataset.severity = issue.severity;
-      row.textContent = issue.message;
-      noteBody.appendChild(row);
-    });
-    note.hidden = false;
-    positionNote();
-    ensureTracking();
-  }
-
-  // Reposition overlays only when something moved. A perpetual animation frame
-  // loop here used to call getBoundingClientRect for every badge on every frame,
-  // which is what made large projects feel sluggish.
-  function ensureTracking() {
-    if (trackingHandle !== null) return;
-    trackingHandle = requestAnimationFrame(() => {
-      trackingHandle = null;
-      positionIssueBadges();
-      if (note && !note.hidden) positionNote();
-      if (state.prediction) positionPrediction();
-    });
-  }
-
-  function positionNote() {
-    if (!note || note.hidden || !noteBlockId) return;
-    const badge = issueBadges.get(noteBlockId);
-    if (!badge || badge.hidden) {
-      hideNote();
-      return;
-    }
-    let anchor;
-    try {
-      anchor = badge.getBoundingClientRect();
-    } catch (error) {
-      hideNote();
-      return;
-    }
-    const width = note.offsetWidth || 280;
-    const height = note.offsetHeight || 80;
-    let left = anchor.right + 6;
-    if (left + width > window.innerWidth - 8) {
-      left = anchor.left - width - 6;
-    }
-    left = Math.max(8, Math.min(window.innerWidth - width - 8, left));
-    const top = Math.max(
-      8,
-      Math.min(window.innerHeight - height - 8, anchor.top - 4)
-    );
-    note.style.left = `${Math.round(left)}px`;
-    note.style.top = `${Math.round(top)}px`;
-  }
-
-  function scheduleHideNote() {
-    if (notePinned) return;
-    clearTimeout(noteHideTimer);
-    noteHideTimer = setTimeout(hideNote, 180);
-  }
-
-  function cancelHideNote() {
-    clearTimeout(noteHideTimer);
-  }
-
-  function hideNote() {
-    clearTimeout(noteHideTimer);
-    if (note) note.hidden = true;
-    noteBlockId = null;
-    notePinned = false;
-  }
-
-  function revealIssue(issue) {
-    if (!state.vm) return;
-    const target = state.vm.runtime.getTargetById(issue.targetId);
-    if (!target) {
-      showToast("That sprite is no longer in the project.");
-      return;
-    }
-    const center = () => centerOnBlock(issue.blockId);
-    if (!state.vm.editingTarget || state.vm.editingTarget.id !== issue.targetId) {
-      let done = false;
-      const once = () => {
-        if (done) return;
-        done = true;
-        setTimeout(center, 40);
-      };
-      try {
-        if (state.vm.once) state.vm.once("workspaceUpdate", once);
-      } catch (error) {
-        // ignore
-      }
-      try {
-        state.vm.setEditingTarget(issue.targetId);
-      } catch (error) {
-        // ignore
-      }
-      setTimeout(once, 450);
-    } else {
-      center();
-    }
-  }
-
-  function centerOnBlock(blockId) {
-    const workspace = state.workspace || getWorkspace();
-    if (!workspace || !blockId) return;
-    const block = workspace.getBlockById(blockId);
-    if (!block) {
-      showToast("That block has moved or was deleted.");
-      return;
-    }
-    try {
-      workspace.centerOnBlock(blockId);
-      if (block.select) block.select();
-      if (workspace.glowBlock) {
-        workspace.glowBlock(blockId, true);
-        setTimeout(() => {
-          try {
-            workspace.glowBlock(blockId, false);
-          } catch (error) {
-            // ignore
-          }
-        }, 1500);
-      }
-    } catch (error) {
-      // ignore
-    }
-  }
-
-  // ── Runtime performance sampling ──────────────────────────────────────────
-  // Static cost checks cannot see which script is actually hogging the frame.
-  // While a project runs, Sequencer.stepThread is wrapped with two
-  // performance.now() calls. That method is called once per running script per
-  // frame, so the overhead is negligible, and unlike frame-pacing heuristics it
-  // measures the real cost of each stack, including warp-mode custom blocks
-  // that block the whole frame. Costs are kept in a rolling window and only
-  // stacks that dominate the measured time are reported.
-
-  const PERF_WINDOW_MS = 6000;
-  const PERF_CHECK_MS = 2500;
-  const PERF_MIN_STACK_MS = 120;
-  const PERF_MIN_SHARE = 0.35;
-
-  function perfReset() {
-    state.perf = {
-      running: false,
-      sampling: false,
-      original: null,
-      stacks: new Map(),
-      windowStart: 0,
-      checkTimer: null,
-      lastReportAt: 0,
-    };
-  }
-
-  function startRuntimeWatch(vm) {
-    if (!vm || !vm.runtime) return;
-    // A run can start again before its stop event arrives; never wrap the
-    // already-wrapped function or every step would be counted twice.
-    if (state.perf && state.perf.running) return;
-    perfReset();
-    const sequencer = vm.runtime.sequencer;
-    if (!sequencer || typeof sequencer.stepThread !== "function") return;
-
-    const perf = state.perf;
-    perf.running = true;
-    perf.sampling = true;
-    perf.original = sequencer.stepThread;
-    perf.windowStart = Date.now();
-
-    const original = perf.original;
-    sequencer.stepThread = function timedStepThread(thread) {
-      const start = performance.now();
-      try {
-        return original.call(this, thread);
-      } finally {
-        if (state.perf.sampling) {
-          const elapsed = performance.now() - start;
-          const target = originalTarget(thread && thread.target);
-          const topBlock = thread && thread.topBlock;
-          if (target && topBlock) {
-            const key = target.id + ":" + topBlock;
-            const entry = perf.stacks.get(key) || {
-              targetId: target.id,
-              targetName:
-                (target.sprite && target.sprite.name) ||
-                (typeof target.getName === "function" && target.getName()) ||
-                "Target",
-              blockId: topBlock,
-              ms: 0,
-              runs: 0,
-            };
-            entry.ms += elapsed;
-            entry.runs += 1;
-            perf.stacks.set(key, entry);
-          }
-        }
-      }
-    };
-
-    perf.checkTimer = setInterval(() => analyzePerformance(), PERF_CHECK_MS);
-  }
-
-  function originalTarget(target) {
-    if (!target) return null;
-    if (target.isOriginal) return target;
-    const clones = target.sprite && target.sprite.clones;
-    if (Array.isArray(clones)) {
-      for (const clone of clones) {
-        if (clone && clone.isOriginal) return clone;
-      }
-    }
-    return target;
-  }
-
-  function stopRuntimeWatch(vm) {
-    const perf = state.perf;
-    if (!perf) return;
-    perf.running = false;
-    perf.sampling = false;
-    clearInterval(perf.checkTimer);
-    perf.checkTimer = null;
-    const sequencer = vm && vm.runtime && vm.runtime.sequencer;
-    if (sequencer && perf.original) sequencer.stepThread = perf.original;
-    perf.original = null;
-  }
-
-  function analyzePerformance() {
-    const perf = state.perf;
-    if (!perf || !perf.sampling || !perf.stacks.size) return;
-    const now = Date.now();
-    if (now - perf.windowStart < PERF_WINDOW_MS) return;
-
-    let total = 0;
-    perf.stacks.forEach((entry) => {
-      total += entry.ms;
-    });
-    if (total < PERF_MIN_STACK_MS) {
-      perf.stacks.clear();
-      perf.windowStart = now;
-      return;
-    }
-
-    const ranked = Array.from(perf.stacks.values()).sort((a, b) => b.ms - a.ms);
-    const top = ranked[0];
-    perf.stacks.clear();
-    perf.windowStart = now;
-    if (!top || top.ms < PERF_MIN_STACK_MS) return;
-    if (top.ms / total < PERF_MIN_SHARE) return;
-    if (now - perf.lastReportAt < 10000) return;
-    perf.lastReportAt = now;
-
-    const seconds = (PERF_WINDOW_MS / 1000).toFixed(0);
-    const message =
-      "This stack used about " +
-      Math.round(top.ms) +
-      " ms of script time in the last " +
-      seconds +
-      "s (" +
-      Math.round((top.ms / total) * 100) +
-      "% of measured script time, " +
-      top.runs.toLocaleString() +
-      " thread steps). Move expensive work out of its loop, cache repeated lookups, or add a small wait.";
-
-    const item = {
-      code: "perf-runtime-slow",
-      severity: "warning",
-      category: "performance",
-      message,
-      targetId: top.targetId,
-      targetName: top.targetName,
-      blockId: top.blockId,
-      label: "slow stack",
-      runtime: true,
-    };
-
-    const existingIndex = state.runtimeIssues.findIndex(
-      (issue) =>
-        issue.code === "perf-runtime-slow" &&
-        issue.targetId === item.targetId &&
-        issue.blockId === item.blockId
-    );
-    if (existingIndex !== -1) {
-      const existing = state.runtimeIssues[existingIndex];
-      if (existing.message === message) return;
-      state.runtimeIssues.splice(existingIndex, 1);
-    }
-    state.runtimeIssues = [item].concat(state.runtimeIssues).slice(0, 6);
-    renderIssues();
   }
 
   function showToast(text, actionLabel, action) {
@@ -1318,84 +820,9 @@
     clearTimeout(state.toastTimer);
   }
 
-  function addRuntimeIssue(issue) {
-    if (!issue || !issue.message) return;
-    const item = {
-      code: issue.code || "runtime-error",
-      severity: "error",
-      message: issue.message,
-      targetId:
-        issue.targetId ||
-        (state.vm && state.vm.editingTarget && state.vm.editingTarget.id),
-      targetName: issue.targetName || "Current sprite",
-      blockId: issue.blockId,
-      label: issue.label || "runtime",
-      runtime: true,
-    };
-    state.runtimeIssues = [item]
-      .concat(
-        state.runtimeIssues.filter(
-          (existing) => existing.message !== item.message
-        )
-      )
-      .slice(0, 6);
-    renderIssues();
-    const now = Date.now();
-    if (now - state.lastRuntimeToast > 4000) {
-      state.lastRuntimeToast = now;
-      const first = item;
-      showToast("Runtime error in this script", "Show", () => revealIssue(first));
-    }
-  }
-
   function attachVM(vm) {
     if (!vm || typeof vm.on !== "function") return;
-    vm.on("BLOCK_STACK_ERROR", (data) => {
-      const target = vm.editingTarget;
-      addRuntimeIssue({
-        message:
-          "Runtime error: " +
-          String((data && data.value) || "unknown error")
-            .split("\n")[0]
-            .slice(0, 220),
-        targetId: target && target.id,
-        targetName:
-          (target &&
-            ((target.sprite && target.sprite.name) || target.getName())) ||
-          "Current sprite",
-        blockId: data && data.id,
-        label: "error in this script",
-      });
-    });
-    vm.on("COMPILE_ERROR", (target, error) => {
-      addRuntimeIssue({
-        message:
-          "Compile error: " +
-          String((error && error.message) || error || "unknown error").slice(
-            0,
-            220
-          ),
-        targetId: target && target.id,
-        targetName:
-          (target &&
-            ((target.sprite && target.sprite.name) || target.getName())) ||
-          "Current sprite",
-        label: "could not compile",
-      });
-    });
-    vm.on("PROJECT_RUN_START", () => {
-      // Runtime errors belong to the previous run; a fresh run starts clean.
-      if (state.runtimeIssues.length) {
-        state.runtimeIssues = [];
-        renderIssues();
-      }
-      startRuntimeWatch(vm);
-    });
-    vm.on("PROJECT_RUN_STOP", () => {
-      stopRuntimeWatch(vm);
-      scheduleAnalysis(120);
-    });
-    vm.on("workspaceUpdate", () => {
+    vm.on("workspaceUpdate", guarded(() => {
       state.lastEditedId = null;
       state.predictionModel = null;
       hidePrediction();
@@ -1403,15 +830,13 @@
       // discovered metadata before the next prediction.
       refreshCatalog();
       schedulePrediction(450);
-      scheduleAnalysis(160);
       layout();
-    });
-    vm.on("targetsUpdate", () => {
+    }));
+    vm.on("targetsUpdate", guarded(() => {
       state.predictionModel = null;
       refreshCatalog();
-      scheduleAnalysis(180);
       layout();
-    });
+    }));
   }
 
   // Builds block metadata from the live scratch-blocks instance so inputs,
@@ -1487,7 +912,6 @@
     registerAssetLoadingExtension();
     refreshCatalog();
     layout();
-    runAnalysis();
     schedulePrediction(900);
   }
 

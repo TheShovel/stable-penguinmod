@@ -36,23 +36,19 @@ Everything runs in the editor process and works offline.
   variable type. That covers extensions (pen, music, ...) and PenguinMod extras
   automatically, so menus arrive as working dropdowns and colour inputs arrive
   as colour pickers instead of blank text fields.
+- Discovery is **cached**. Block definitions only change when an extension is
+  loaded, so the headless probe runs once and is reused; only the flyout (which
+  carries per-sprite menus) is re-read. A refresh costs about 2 ms instead of
+  30-70 ms, which matters because it runs on every workspace and target update.
 - A block is only ever inserted if every required input and field could be
   filled. Anything that cannot be built completely is skipped rather than left
   as an empty shell.
-- **Checks** appear as small markers next to the relevant block. Hover or focus
-  a marker to read the note; click it to center the block.
-- Markers use three levels: **errors** (red), **warnings** (amber), and
-  **information** (blue).
-- Runtime VM errors use the same markers as static checks.
-- **Performance checks** flag work that costs frame time: heavy forever loops,
-  loops nested without a wait, expensive `touching color?` chains, oversized
-  scripts, and empty loops that still burn a frame slice. While a project runs,
-  slow stacks are measured directly and reported with the block to fix.
+- The prediction chip is repositioned at most once per animation frame, and the
+  assistant does no work at all while you are just panning.
 - **Undo** on the prediction toast removes the inserted block.
 
-The analyzer covers references, unreachable code, empty sockets, loops,
-broadcasts, clones, custom blocks, variables/lists, costumes/backdrops/sounds,
-sprite references, numeric edge cases, and common no-op patterns.
+The assistant only predicts; it does not audit your project. The earlier
+static-analysis and block-marker system has been removed.
 
 ## Packaged projects: lazy asset loading
 
@@ -111,9 +107,9 @@ the editor keeps its eager loading.
 npm test
 ```
 
-The suite exercises the analyzer and predictor with realistic block graphs,
-including a 10,000-block performance case, plus the lazy asset shim, the Asset
-Loading extension, and the patcher.
+The suite exercises the predictor with realistic block graphs, including a
+10,000-block performance case, plus the lazy asset shim, the Asset Loading
+extension, and the patcher.
 
 To run the integration test against a real project, point it at a **copy** of a
 PMP file:

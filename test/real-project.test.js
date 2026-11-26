@@ -108,7 +108,7 @@ function convertTarget(raw) {
 }
 
 test(
-  "the copied real project analyzes and predicts without false hat reports",
+  "the copied real project builds a prediction model and suggests a block",
   { skip: available ? false : "set PAI_REAL_PROJECT to a copied .pmp path" },
   () => {
     const raw = readProjectJson(projectPath);
@@ -121,33 +121,9 @@ test(
       },
     };
 
-    const start = process.hrtime.bigint();
-    const result = Core.analyzeProject(vm);
-    const elapsed = Number(process.hrtime.bigint() - start) / 1e6;
-    assert.ok(!result.error, result.error);
-    assert.ok(result.count > 0);
-    assert.ok(elapsed < 1000, `analysis took ${elapsed.toFixed(1)}ms`);
-    assert.ok(
-      result.issues.every((issue) =>
-        ["error", "warning", "info"].includes(issue.severity)
-      )
-    );
-
-    const noHatIds = result.issues
-      .filter((issue) => issue.code === "no-hat")
-      .map((issue) => issue.blockId);
-    for (const extensionHat of ["ow", "q:", "q?"]) {
-      assert.ok(
-        !noHatIds.includes(extensionHat),
-        `extension hat ${extensionHat} was reported as no-hat`
-      );
-    }
-
-    assert.equal(
-      result.issues.filter((issue) => issue.code === "missing-procedure").length,
-      0
-    );
-
+    // The check/analysis system has been removed; this test now covers what the
+    // assistant still does on a real project: build a prediction model and
+    // produce a usable suggestion.
     const game = targets.find(
       (item) => !item.isStage && (item.sprite.name || "").toLowerCase() === "game"
     );

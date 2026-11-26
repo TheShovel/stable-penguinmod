@@ -333,6 +333,43 @@
     return total;
   }
 
+  // The headless probe depends only on the block *definitions*, which never
+  // change while the editor is open. It used to run on every workspace and
+  // target update: 342 newBlock calls costing 30-70ms each time. Cache it and
+  // invalidate only when the set of block definitions actually changes (i.e.
+  // an extension is loaded).
+  let probeCache = null;
+  let probeSignature = "";
+
+  function blockSignature(blocks) {
+    // Cheap identity for "which definitions exist". Sorted so extension load
+    // order does not invalidate unnecessarily.
+    const keys = Object.keys(blocks.Blocks);
+    keys.sort();
+    return keys.length + ":" + keys.join(",");
+  }
+
+  function buildProbe(blocks, toolboxShadows) {
+    const probe = new blocks.Workspace();
+    const found = new Map();
+    try {
+      Object.keys(blocks.Blocks).forEach((opcode) => {
+        const definition = blocks.Blocks[opcode];
+        if (!definition || typeof definition.init !== "function") return;
+        let block = null;
+        safe(() => {
+          block = probe.newBlock(opcode);
+          const meta = describeBlock(block, blocks, toolboxShadows);
+          if (meta) found.set(opcode, meta);
+        }, null);
+        if (block) safe(() => block.dispose(false), null);
+      });
+    } finally {
+      safe(() => probe.dispose(), null);
+    }
+    return found;
+  }
+
   /**
    * @param {object} blocks the ScratchBlocks namespace
    * @param {object} workspace the main workspace (for its rendered flyout)
@@ -343,13 +380,9 @@
     if (!blocks || !blocks.Blocks) return catalog;
     const toolboxShadows = parseToolboxShadows(blocks);
 
-    const remember = (opcode, meta) => {
-      if (!opcode || !meta) return;
-      const existing = catalog.get(opcode);
-      if (!existing || score(meta) > score(existing)) catalog.set(opcode, meta);
-    };
-
-    // 1) Rendered flyout blocks: the richest source, with live menus.
+    // 1) Rendered flyout blocks: carries the live menus for this target, so it
+    //    is re-read every call. It is cheap (a few hundred already-built
+    //    blocks, no newBlock/render).
     safe(() => {
       const flyout =
         workspace && workspace.getFlyout && workspace.getFlyout()
@@ -358,26 +391,26 @@
       if (!flyout || !flyout.getTopBlocks) return;
       flyout.getTopBlocks(false).forEach((block) => {
         if (!block || !block.type) return;
-        safe(() => remember(block.type, describeBlock(block, blocks, toolboxShadows)));
+        safe(() => {
+          const meta = describeBlock(block, blocks, toolboxShadows);
+          const existing = catalog.get(block.type);
+          if (meta && (!existing || score(meta) > score(existing))) {
+            catalog.set(block.type, meta);
+          }
+        }, null);
       });
     }, null);
 
-    // 2) Headless probe for everything else.
-    safe(() => {
-      const probe = new blocks.Workspace();
-      Object.keys(blocks.Blocks).forEach((opcode) => {
-        const definition = blocks.Blocks[opcode];
-        if (!definition || typeof definition.init !== "function") return;
-        if (catalog.has(opcode) && score(catalog.get(opcode)) > 6) return;
-        let block = null;
-        safe(() => {
-          block = probe.newBlock(opcode);
-          remember(opcode, describeBlock(block, blocks, toolboxShadows));
-        }, null);
-        if (block) safe(() => block.dispose(false), null);
-      });
-      safe(() => probe.dispose(), null);
-    }, null);
+    // 2) Cached headless probe for everything the flyout does not cover.
+    const signature = blockSignature(blocks);
+    if (!probeCache || probeSignature !== signature) {
+      probeCache = buildProbe(blocks, toolboxShadows);
+      probeSignature = signature;
+    }
+    probeCache.forEach((meta, opcode) => {
+      const existing = catalog.get(opcode);
+      if (!existing || score(meta) > score(existing)) catalog.set(opcode, meta);
+    });
 
     return catalog;
   }

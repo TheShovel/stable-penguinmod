@@ -101,6 +101,57 @@ npm run patch:lazy-assets
 The patch is idempotent and only touches `build/packager-app/scaffolding/*`, so
 the editor keeps its eager loading.
 
+## Runtime performance
+
+While a project runs, the VM executes the same handful of bookkeeping
+operations on every tick. Those paths were doing far more allocation than they
+needed to, so `tools/patch-runtime-perf.js` rewrites them in the compiled
+bundles:
+
+- Thread status checks used static getters (`Thread.STATUS_RUNNING` and
+  friends), which are function calls. They are inlined to their numeric values.
+  The getters stay in place, and comments keep the readable names.
+- `Thread#getId` rebuilt its `"<target>&<block>"` string on every call. It is
+  now cached and invalidated only when the target or top block actually changes.
+- `Runtime#_step` called `filter()` on the thread list every tick, allocating a
+  fresh array even when no thread had been killed. It compacts in place instead.
+- The per-tick monitor-thread count built two spread copies plus a third
+  combined array. It now counts in place.
+- **Block glow is removed.** The editor highlighted the running stack by
+  resolving every thread's current block back to a script id on every tick and
+  diffing that against the previous frame. It is decoration, and in a packaged
+  project nothing observes it at all, so the whole path is gone:
+  `requestScriptGlowInFrame` bookkeeping, `_updateGlows`, the glow calls in
+  `_step`/`setEditingTarget`, and the per-block flag in `execute`. Running blocks
+  no longer light up. `glowScript`/`glowBlock` and the `SCRIPT_GLOW_*`/
+  `BLOCK_GLOW_*` constants stay defined so existing subscribers keep working;
+  the events simply never fire. `quietGlow` remains as a no-op because
+  `Blocks#deleteBlock` still calls it, and `blockGlowInFrame` is kept because the
+  `jg_3d` extension reads it to report which block is executing.
+- `execute()` re-tested `blockContainer.forceNoGlow` on every block; the result
+  is fixed for the call, so it is hoisted out of the loop. (That flag now only
+  gates the retained `blockGlowInFrame` tracking.)
+
+The rewrites are pure optimisations (same inputs, same outputs) apart from the
+glow removal, which is a deliberate feature deletion. Each rewrite is anchored
+on exact upstream text and must match exactly once, so a bundle built from
+different sources fails loudly rather than being silently mangled.
+
+```bash
+npm run patch:runtime-perf   # apply to both scaffolding bundles and the editor chunk
+npm run bench:runtime-perf   # compare against the pristine bundle from git
+```
+
+Both scripts are idempotent. The benchmarks measure the real call paths against
+the committed bundle from `git HEAD`.
+
+| Hot path | Before | After | Speed-up |
+| --- | --- | --- | --- |
+| `updateThreadMap` (200 threads) | 1.24 s | 0.24 s | 5.1x |
+| Glow pass (200 threads) | 3.16 s | 0 | removed |
+| Thread compaction (200 threads) | 0.39 s | 0.07 s | 5.4x |
+| Monitor thread count (240 threads) | 0.38 s | 0.09 s | 4.1x |
+
 ## Tests
 
 ```bash

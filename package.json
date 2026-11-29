@@ -11,7 +11,9 @@
     "build:linux": "electron-builder --linux",
     "build:appimage": "electron-builder --linux AppImage",
     "build:deb": "electron-builder --linux deb",
-    "patch:lazy-assets": "node tools/patch-lazy-assets.js"
+    "patch:lazy-assets": "node tools/patch-lazy-assets.js",
+    "patch:runtime-perf": "node tools/patch-runtime-perf.js",
+    "bench:runtime-perf": "node tools/bench-runtime-perf.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

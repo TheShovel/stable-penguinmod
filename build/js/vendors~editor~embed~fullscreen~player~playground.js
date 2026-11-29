@@ -363653,21 +363653,21 @@ class BlockUtility {
    * Set the thread to yield.
    */
   yield() {
-    this.thread.status = Thread.STATUS_YIELD;
+    this.thread.status = 2;
   }
 
   /**
    * pm: Set the thread to the running state.
    */
   defaultStatus() {
-    this.thread.status = Thread.STATUS_RUNNING;
+    this.thread.status = 0;
   }
 
   /**
    * Set the thread to yield until the next tick of the runtime.
    */
   yieldTick() {
-    this.thread.status = Thread.STATUS_YIELD_TICK;
+    this.thread.status = 3;
   }
 
   /**
@@ -365422,7 +365422,7 @@ const handleReport = function handleReport(resolvedValue, sequencer, thread, blo
   if (isHat) {
     // Hat predicate was evaluated.
     if (thread.stackClick) {
-      thread.status = Thread.STATUS_RUNNING;
+      thread.status = 0;
     } else if (sequencer.runtime.getIsEdgeActivatedHat(opcode)) {
       // If this is an edge-activated hat, only proceed if the value is
       // true and used to be false, or the stack was activated explicitly
@@ -365431,13 +365431,13 @@ const handleReport = function handleReport(resolvedValue, sequencer, thread, blo
       const oldEdgeValue = thread.target.updateEdgeActivatedValue(currentBlockId, resolvedValue);
       const edgeWasActivated = hasOldEdgeValue ? !oldEdgeValue && resolvedValue : resolvedValue;
       if (edgeWasActivated) {
-        thread.status = Thread.STATUS_RUNNING;
+        thread.status = 0;
       } else {
         sequencer.retireThread(thread);
       }
     } else if (resolvedValue) {
       // Predicate returned true: allow the script to run.
-      thread.status = Thread.STATUS_RUNNING;
+      thread.status = 0;
     } else {
       // Predicate returned false: do not allow script to run
       sequencer.retireThread(thread);
@@ -365463,13 +365463,13 @@ const handleReport = function handleReport(resolvedValue, sequencer, thread, blo
       }
     }
     // Finished any yields.
-    thread.status = Thread.STATUS_RUNNING;
+    thread.status = 0;
   }
 };
 const handlePromise = (primitiveReportedValue, sequencer, thread, blockCached, lastOperation) => {
-  if (thread.status === Thread.STATUS_RUNNING) {
+  if (thread.status === 0) {
     // Primitive returned a promise; automatically yield thread.
-    thread.status = Thread.STATUS_PROMISE_WAIT;
+    thread.status = 1;
   }
   // Promise handlers
   primitiveReportedValue.then(resolvedValue => {
@@ -365502,7 +365502,7 @@ const handlePromise = (primitiveReportedValue, sequencer, thread, blockCached, l
     // Promise rejected: the primitive had some error.
     // Log it and proceed.
     log.warn('Primitive rejected promise: ', rejectionReason);
-    thread.status = Thread.STATUS_RUNNING;
+    thread.status = 0;
     thread.popStack();
   });
 };
@@ -365844,14 +365844,6 @@ const execute = function execute(sequencer, thread) {
 
     // Fields are set during opCached initialization.
 
-    // Blocks should glow when a script is starting,
-    // not after it has finished (see #1404).
-    // Only blocks in blockContainers that don't forceNoGlow
-    // should request a glow.
-    if (!blockContainer.forceNoGlow) {
-      thread.requestScriptGlowInFrame = true;
-    }
-
     // Inputs are set during previous steps in the loop.
 
     const primitiveReportedValue = blockFunction(argValues, blockUtility);
@@ -365884,7 +365876,7 @@ const execute = function execute(sequencer, thread) {
       // We are waiting for a promise. Stop running this set of operations
       // and continue them later after thawing the reported values.
       break;
-    } else if (thread.status === Thread.STATUS_RUNNING) {
+    } else if (thread.status === 0) {
       if (lastOperation) {
         handleReport(primitiveReportedValue, sequencer, thread, opCached, lastOperation);
       } else {
@@ -365901,7 +365893,7 @@ const execute = function execute(sequencer, thread) {
           parentValues[inputName] = primitiveReportedValue;
         }
       }
-    } else if (thread.status === Thread.STATUS_DONE) {
+    } else if (thread.status === 4) {
       // Nothing else to execute.
       break;
     }
@@ -368702,7 +368694,7 @@ class Runtime extends EventEmitter {
    * @return {boolean} True if the thread is active/running.
    */
   isActiveThread(thread) {
-    return thread.stack.length > 0 && thread.status !== Thread.STATUS_DONE && this.threads.indexOf(thread) > -1;
+    return thread.stack.length > 0 && thread.status !== 4 && this.threads.indexOf(thread) > -1;
   }
 
   /**
@@ -368711,7 +368703,7 @@ class Runtime extends EventEmitter {
    * @return {boolean} True if the thread is waiting
    */
   isWaitingThread(thread) {
-    return thread.status === Thread.STATUS_PROMISE_WAIT || thread.status === Thread.STATUS_YIELD_TICK || !this.isActiveThread(thread);
+    return thread.status === 1 || thread.status === 3 || !this.isActiveThread(thread);
   }
 
   /**
@@ -368730,7 +368722,7 @@ class Runtime extends EventEmitter {
     // Remove any existing thread.
     for (let i = 0; i < this.threads.length; i++) {
       // Toggling a script that's already running turns it off
-      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== Thread.STATUS_DONE) {
+      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4) {
         const blockContainer = opts.target.blocks;
         const opcode = blockContainer.getOpcode(blockContainer.getBlock(topBlockId));
         if (this.getIsEdgeActivatedHat(opcode) && this.threads[i].stackClick !== opts.stackClick) {
@@ -368755,7 +368747,7 @@ class Runtime extends EventEmitter {
     if (!optTarget) optTarget = this._editingTarget;
     for (let i = 0; i < this.threads.length; i++) {
       // Don't re-add the script if it's already running
-      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== Thread.STATUS_DONE && this.threads[i].updateMonitor) {
+      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4 && this.threads[i].updateMonitor) {
         return;
       }
     }
@@ -368858,7 +368850,7 @@ class Runtime extends EventEmitter {
         for (let j = 0; j < startingThreadListLength; j++) {
           if (this.threads[j].target === target && this.threads[j].topBlock === topBlockId &&
           // stack click threads and hat threads can coexist
-          !this.threads[j].stackClick && this.threads[j].status !== Thread.STATUS_DONE) {
+          !this.threads[j].stackClick && this.threads[j].status !== 4) {
             // Some thread is already running.
             return;
           }
@@ -369173,8 +369165,25 @@ class Runtime extends EventEmitter {
       this.profiler.start(stepProfilerId);
     }
 
-    // Clean up threads that were told to stop during or since the last step
-    this.threads = this.threads.filter(thread => !thread.isKilled);
+    // Clean up threads that were told to stop during or since the last step.
+    // Compacting in place keeps the array identity and allocates nothing on a
+    // frame where no thread was killed.
+    const allThreads = this.threads;
+    let killedThreads = false;
+    for (let ti = 0; ti < allThreads.length; ti++) {
+      if (allThreads[ti].isKilled) {
+        killedThreads = true;
+        break;
+      }
+    }
+    if (killedThreads) {
+      let keptThreads = 0;
+      for (let ti = 0; ti < allThreads.length; ti++) {
+        const thread = allThreads[ti];
+        if (!thread.isKilled) allThreads[keptThreads++] = thread;
+      }
+      allThreads.length = keptThreads;
+    }
     this.updateThreadMap();
 
     // Find all edge-activated hats, and add them to threads to be evaluated.
@@ -369199,10 +369208,16 @@ class Runtime extends EventEmitter {
       this.profiler.stop();
     }
     this.emit(Runtime.AFTER_EXECUTE);
-    this._updateGlows(doneThreads);
     // Add done threads so that even if a thread finishes within 1 frame, the green
     // flag will still indicate that a script ran.
-    this._emitProjectRunStatus(this.threads.length + doneThreads.length - this._getMonitorThreadCount([...this.threads, ...doneThreads]));
+    let monitorThreadCount = 0;
+    for (let mi = 0; mi < this.threads.length; mi++) {
+      if (this.threads[mi].updateMonitor) monitorThreadCount++;
+    }
+    for (let mi = 0; mi < doneThreads.length; mi++) {
+      if (doneThreads[mi].updateMonitor) monitorThreadCount++;
+    }
+    this._emitProjectRunStatus(this.threads.length + doneThreads.length - monitorThreadCount);
     // Store threads that completed this iteration for testing and other
     // internal purposes.
     this._lastStepDoneThreads = doneThreads;
@@ -369272,9 +369287,6 @@ class Runtime extends EventEmitter {
   setEditingTarget(editingTarget) {
     const oldEditingTarget = this._editingTarget;
     this._editingTarget = editingTarget;
-    // Script glows must be cleared.
-    this._scriptGlowsPreviousFrame = [];
-    this._updateGlows();
     if (oldEditingTarget !== this._editingTarget) {
       this.requestToolboxExtensionsUpdate();
     }
@@ -369571,55 +369583,6 @@ class Runtime extends EventEmitter {
    * Looks at `this.threads` and notices which have turned on/off new glows.
    * @param {Array.<Thread>=} optExtraThreads Optional list of inactive threads.
    */
-  _updateGlows(optExtraThreads) {
-    const searchThreads = [];
-    searchThreads.push.apply(searchThreads, this.threads);
-    if (optExtraThreads) {
-      searchThreads.push.apply(searchThreads, optExtraThreads);
-    }
-    // Set of scripts that request a glow this frame.
-    const requestedGlowsThisFrame = [];
-    // Final set of scripts glowing during this frame.
-    const finalScriptGlows = [];
-    // Find all scripts that should be glowing.
-    for (let i = 0; i < searchThreads.length; i++) {
-      const thread = searchThreads[i];
-      const target = thread.target;
-      if (target === this._editingTarget) {
-        const blockForThread = thread.blockGlowInFrame;
-        if (thread.requestScriptGlowInFrame || thread.stackClick) {
-          let script = target.blocks.getTopLevelScript(blockForThread);
-          if (!script) {
-            // Attempt to find in flyout blocks.
-            script = this.flyoutBlocks.getTopLevelScript(blockForThread);
-          }
-          if (script) {
-            requestedGlowsThisFrame.push(script);
-          }
-        }
-      }
-    }
-    // Compare to previous frame.
-    for (let j = 0; j < this._scriptGlowsPreviousFrame.length; j++) {
-      const previousFrameGlow = this._scriptGlowsPreviousFrame[j];
-      if (requestedGlowsThisFrame.indexOf(previousFrameGlow) < 0) {
-        // Glow turned off.
-        this.glowScript(previousFrameGlow, false);
-      } else {
-        // Still glowing.
-        finalScriptGlows.push(previousFrameGlow);
-      }
-    }
-    for (let k = 0; k < requestedGlowsThisFrame.length; k++) {
-      const currentFrameGlow = requestedGlowsThisFrame[k];
-      if (this._scriptGlowsPreviousFrame.indexOf(currentFrameGlow) < 0) {
-        // Glow turned on.
-        this.glowScript(currentFrameGlow, true);
-        finalScriptGlows.push(currentFrameGlow);
-      }
-    }
-    this._scriptGlowsPreviousFrame = finalScriptGlows;
-  }
 
   /**
    * Emit run start/stop after each tick. Emits when `this.threads.length` goes
@@ -369638,17 +369601,11 @@ class Runtime extends EventEmitter {
   }
 
   /**
-   * "Quiet" a script's glow: stop the VM from generating glow/unglow events
-   * about that script. Use when a script has just been deleted, but we may
-   * still be tracking glow data about it.
+   * Glow is removed at runtime (see tools/patch-runtime-perf.js). Kept as a
+   * no-op so callers that tidy up after deleting a script keep working.
    * @param {!string} scriptBlockId Id of top-level block in script to quiet.
    */
-  quietGlow(scriptBlockId) {
-    const index = this._scriptGlowsPreviousFrame.indexOf(scriptBlockId);
-    if (index > -1) {
-      this._scriptGlowsPreviousFrame.splice(index, 1);
-    }
-  }
+  quietGlow(scriptBlockId) {}
 
   /**
    * Emit feedback for block glowing (used in the sequencer).
@@ -370293,22 +370250,22 @@ class Sequencer {
       for (let i = 0; i < threads.length; i++) {
         const activeThread = this.activeThread = threads[i];
         // Check if the thread is done so it is not executed.
-        if (activeThread.stack.length === 0 || activeThread.status === Thread.STATUS_DONE) {
+        if (activeThread.stack.length === 0 || activeThread.status === 4) {
           // Finished with this thread.
           stoppedThread = true;
           continue;
         }
-        if (activeThread.status === Thread.STATUS_PAUSED) {
+        if (activeThread.status === 5) {
           if (activeThread.timer && !activeThread.timer._pausedTime) {
             activeThread.timer.pause();
           }
           continue;
         }
-        if (activeThread.status === Thread.STATUS_YIELD_TICK && !ranFirstTick) {
+        if (activeThread.status === 3 && !ranFirstTick) {
           // Clear single-tick yield from the last call of `stepThreads`.
-          activeThread.status = Thread.STATUS_RUNNING;
+          activeThread.status = 0;
         }
-        if (activeThread.status === Thread.STATUS_RUNNING || activeThread.status === Thread.STATUS_YIELD) {
+        if (activeThread.status === 0 || activeThread.status === 2) {
           // Normal-mode thread: step.
           if (this.runtime.profiler !== null) {
             if (stepThreadProfilerId === -1) {
@@ -370321,12 +370278,12 @@ class Sequencer {
           this.stepThread(activeThread);
           activeThread.warpTimer = null;
         }
-        if (activeThread.status === Thread.STATUS_RUNNING) {
+        if (activeThread.status === 0) {
           numActiveThreads++;
         }
         // Check if the thread completed while it just stepped to make
         // sure we remove it before the next iteration of all threads.
-        if (activeThread.stack.length === 0 || activeThread.status === Thread.STATUS_DONE) {
+        if (activeThread.stack.length === 0 || activeThread.status === 4) {
           // Finished with this thread.
           stoppedThread = true;
         }
@@ -370343,7 +370300,7 @@ class Sequencer {
         let nextActiveThread = 0;
         for (let i = 0; i < this.runtime.threads.length; i++) {
           const thread = this.runtime.threads[i];
-          if (thread.stack.length !== 0 && thread.status !== Thread.STATUS_DONE) {
+          if (thread.stack.length !== 0 && thread.status !== 4) {
             this.runtime.threads[nextActiveThread] = thread;
             nextActiveThread++;
           } else {
@@ -370374,7 +370331,7 @@ class Sequencer {
 
       // Did the null follow a hat block?
       if (thread.stack.length === 0) {
-        thread.status = Thread.STATUS_DONE;
+        thread.status = 4;
         return;
       }
     }
@@ -370403,23 +370360,23 @@ class Sequencer {
       }
       thread.blockGlowInFrame = currentBlockId;
       // If the thread has yielded or is waiting, yield to other threads.
-      if (thread.status === Thread.STATUS_YIELD) {
+      if (thread.status === 2) {
         // Mark as running for next iteration.
-        thread.status = Thread.STATUS_RUNNING;
+        thread.status = 0;
         // In warp mode, yielded blocks are re-executed immediately.
         if (isWarpMode && thread.warpTimer.timeElapsed() <= Sequencer.WARP_TIME) {
           continue;
         }
         return;
-      } else if (thread.status === Thread.STATUS_PROMISE_WAIT) {
+      } else if (thread.status === 1) {
         // A promise was returned by the primitive. Yield the thread
         // until the promise resolves. Promise resolution should reset
         // thread.status to Thread.STATUS_RUNNING.
         return;
-      } else if (thread.status === Thread.STATUS_YIELD_TICK) {
+      } else if (thread.status === 3) {
         // stepThreads will reset the thread to Thread.STATUS_RUNNING
         return;
-      } else if (thread.status === Thread.STATUS_DONE) {
+      } else if (thread.status === 4) {
         // Nothing more to execute.
         return;
       }
@@ -370432,7 +370389,7 @@ class Sequencer {
         thread.popStack();
         if (thread.stack.length === 0) {
           // No more stack to run!
-          thread.status = Thread.STATUS_DONE;
+          thread.status = 4;
           return;
         }
         const stackFrame = thread.peekStackFrame();
@@ -370504,7 +370461,7 @@ class Sequencer {
     thread.pushStack(definition);
     // In known warp-mode threads, only yield when time is up.
     if (thread.peekStackFrame().warpMode && thread.warpTimer.timeElapsed() > Sequencer.WARP_TIME) {
-      thread.status = Thread.STATUS_YIELD;
+      thread.status = 2;
     } else {
       // Look for warp-mode flag on definition, and set the thread
       // to warp-mode if needed.
@@ -370523,7 +370480,7 @@ class Sequencer {
         thread.peekStackFrame().warpMode = true;
       } else if (isRecursive) {
         // In normal-mode threads, yield any time we have a recursive call.
-        thread.status = Thread.STATUS_YIELD;
+        thread.status = 2;
       }
     }
   }
@@ -370535,8 +370492,7 @@ class Sequencer {
   retireThread(thread) {
     thread.stack = [];
     thread.stackFrame = [];
-    thread.requestScriptGlowInFrame = false;
-    thread.status = Thread.STATUS_DONE;
+    thread.status = 4;
     if (thread.isCompiled) {
       thread.procedures = null;
       thread.generator = null;
@@ -371535,12 +371491,6 @@ class Thread {
     this.blockContainer = null;
 
     /**
-     * Whether the thread requests its script to glow during this frame.
-     * @type {boolean}
-     */
-    this.requestScriptGlowInFrame = false;
-
-    /**
      * Which block ID should glow during this frame, if any.
      * @type {?string}
      */
@@ -371644,7 +371594,12 @@ class Thread {
     return "".concat(target.id, "&").concat(topBlock);
   }
   getId() {
-    return Thread.getIdFromTargetAndBlock(this.target, this.topBlock);
+    if (this._idTarget !== this.target || this._idTopBlock !== this.topBlock) {
+      this._idTarget = this.target;
+      this._idTopBlock = this.topBlock;
+      this._cachedId = Thread.getIdFromTargetAndBlock(this.target, this.topBlock);
+    }
+    return this._cachedId;
   }
 
   /**
@@ -371704,8 +371659,7 @@ class Thread {
     }
     if (this.stack.length === 0) {
       // Clean up!
-      this.requestScriptGlowInFrame = false;
-      this.status = Thread.STATUS_DONE;
+      this.status = 4;
     }
   }
 
@@ -371756,7 +371710,7 @@ class Thread {
    */
   pause() {
     this.originalStatus = this.status;
-    this.status = Thread.STATUS_PAUSED;
+    this.status = 5;
     if (this.timer) this.timer.pause();
   }
 
@@ -371889,7 +371843,6 @@ class Thread {
     this.executableHat = result.executableHat;
     if (!this.blockContainer.forceNoGlow) {
       this.blockGlowInFrame = this.topBlock;
-      this.requestScriptGlowInFrame = true;
     }
     this.isCompiled = true;
   }

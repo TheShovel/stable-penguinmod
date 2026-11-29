@@ -131,6 +131,25 @@ bundles:
 - `execute()` re-tested `blockContainer.forceNoGlow` on every block; the result
   is fixed for the call, so it is hoisted out of the loop. (That flag now only
   gates the retained `blockGlowInFrame` tracking.)
+- The monitor tick was O(monitors × threads). `runAllMonitored` calls
+  `addMonitorScript` for every visible monitor, and each call scanned the whole
+  thread list. The runtime now collects the live monitor top blocks once per
+  tick into a `Set`, so each monitor costs one lookup. The scan is still used as
+  a fallback for monitors with no owning target.
+- The monitor cache did two `getBlock()` lookups per monitored block and then
+  destructured every entry on every tick. It builds in one pass now.
+- The draw loop called `drawable.scale`, a getter that allocates a fresh
+  `[x, y]` array, once per drawable per frame. It reads the internal vector.
+- Per drawable, `_drawThese` copied uniforms into a loop-local object up to
+  three times (before the viewport test, after it, then merged with the skin
+  uniforms); only the last copy was ever used. The transform is still refreshed
+  before the viewport test, but the uniforms are copied exactly once.
+- Every drawable called `setTextureParameters`, issuing two `gl.texParameteri`
+  calls even when the filter was already correct. The applied filter is cached
+  per texture. The cache key includes the drawable's direction, enabled effects
+  and both scale axes, because `SVGSkin.useNearest` depends on all of them —
+  a rotating sprite must be able to switch modes on the same texture. Pen skins
+  redraw into their texture, so they bypass the cache entirely.
 
 The rewrites are pure optimisations (same inputs, same outputs) apart from the
 glow removal, which is a deliberate feature deletion. Each rewrite is anchored
@@ -139,18 +158,59 @@ different sources fails loudly rather than being silently mangled.
 
 ```bash
 npm run patch:runtime-perf   # apply to both scaffolding bundles and the editor chunk
-npm run bench:runtime-perf   # compare against the pristine bundle from git
+npm run bench:runtime-perf   # compare against the pre-patch baseline commit
 ```
 
-Both scripts are idempotent. The benchmarks measure the real call paths against
-the committed bundle from `git HEAD`.
+Both scripts are idempotent. The benchmark compares against the last commit
+before this work (pass a ref to compare against something else); comparing to
+`HEAD` is meaningless once the patches are committed.
 
-| Hot path | Before | After | Speed-up |
+| Hot path | Before | After | Result |
 | --- | --- | --- | --- |
-| `updateThreadMap` (200 threads) | 1.24 s | 0.24 s | 5.1x |
-| Glow pass (200 threads) | 3.16 s | 0 | removed |
-| Thread compaction (200 threads) | 0.39 s | 0.07 s | 5.4x |
-| Monitor thread count (240 threads) | 0.38 s | 0.09 s | 4.1x |
+| Monitor tick (40 monitors, 240 threads) | 945 ms | 101 ms | 9.3x |
+| `updateThreadMap` (200 threads) | 1.41 s | 0.22 s | 6.5x |
+| Thread compaction (200 threads) | 352 ms | 67 ms | 5.3x |
+| Monitor thread count (240 threads) | 354 ms | 92 ms | 3.8x |
+| Glow pass (200 threads) | 3.57 s | 0 | removed |
+| Texture filtering (200 frames × 100 sprites) | 40 000 GL calls | 200 | 200x fewer |
+
+## Editor UI
+
+The editor is a compiled React 16.4 app, and there is no GUI source in this
+repo — `build/js/*` are committed webpack outputs. Changes to it are surgical
+rewrites of the shipped bundle text, applied by `tools/patch-editor-ui.js`.
+
+The one measured problem is **monitor churn**. While any monitor is visible,
+every VM tick used to run this chain:
+
+1. `execute` → `handleReport` → `runtime.requestUpdateMonitor(Map({...}))`
+2. `requestUpdateMonitor` did `_monitorState.set(id, record)`, which always
+   produced a new `OrderedMap` identity, even when the value was identical
+3. `_step` saw `!_prevMonitorState.equals(_monitorState)` and emitted
+   `MONITORS_UPDATE`
+4. the GUI dispatched redux `UPDATE_MONITORS`
+5. `connect()` rebuilt `{monitors, monitorLayout, customStageSize}`
+6. `<MonitorList>` re-ran `.filter().map()` and re-rendered every `<Monitor>`
+
+So with N visible monitors the whole overlay reconciled at the frame rate
+whether or not anything changed. Two changes break the chain:
+
+- **`requestUpdateMonitor` keeps identity.** It compares the merged record with
+  the existing one and only assigns when they differ, so an unchanged value
+  emits nothing, dispatches nothing and renders nothing.
+- **`<Monitor>` is memoised.** React 16.4 has no `React.memo` (that landed in
+  16.6), so the exported component is wrapped in one that shallow-compares
+  props. Every monitor prop is a flat primitive, and `params` comes from an
+  immutable record, so the comparison is exact.
+
+The VM half is applied to the editor's vendor chunk and both packaged runtime
+bundles, since the packaged player shows monitors too.
+
+```bash
+npm run patch:editor-ui
+```
+
+Idempotent, like the other patchers.
 
 ## Tests
 

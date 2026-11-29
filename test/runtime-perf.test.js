@@ -266,3 +266,159 @@ test("inlining status constants leaves comments and strings untouched", () => {
   assert.ok(patched.source.includes("/* block comment Thread.STATUS_DONE */"));
   assert.ok(patched.source.includes("'Thread.STATUS_PAUSED'"));
 });
+
+test("monitor dedupe matches the original per-monitor scan", () => {
+  const bundle = read(scaffoldMin);
+  const body = sliceBetween(
+    bundle,
+    "  addMonitorScript(topBlockId, optTarget, knownRunning) {",
+    "  /**\n   * Run a function `f` for all scripts"
+  );
+  const { method: addMonitorScript } = compileMethod(body, { Set, Object });
+  assert.equal(typeof addMonitorScript, "function");
+
+  // The original implementation, verbatim from the pre-patch bundle.
+  const originalAddMonitorScript = function (topBlockId, optTarget) {
+    if (!optTarget) optTarget = this._editingTarget;
+    for (let i = 0; i < this.threads.length; i++) {
+      if (
+        this.threads[i].topBlock === topBlockId &&
+        this.threads[i].status !== 4 &&
+        this.threads[i].updateMonitor
+      ) {
+        return;
+      }
+    }
+    this._pushThread(topBlockId, optTarget, { updateMonitor: true });
+  };
+
+  const scenarios = [
+    {
+      name: "no threads",
+      threads: [],
+      requested: ["m1", "m1"],
+    },
+    {
+      name: "already running monitor",
+      threads: [{ topBlock: "m1", status: 0, updateMonitor: true }],
+      requested: ["m1"],
+    },
+    {
+      name: "same block but a normal thread (not a monitor)",
+      threads: [{ topBlock: "m1", status: 0, updateMonitor: false }],
+      requested: ["m1"],
+    },
+    {
+      name: "monitor thread finished (status 4)",
+      threads: [{ topBlock: "m1", status: 4, updateMonitor: true }],
+      requested: ["m1"],
+    },
+    {
+      name: "several monitors, duplicate requests",
+      threads: [{ topBlock: "m2", status: 0, updateMonitor: true }],
+      requested: ["m1", "m2", "m1", "m3", "m2"],
+    },
+  ];
+
+  const makeRuntime = () => {
+    const pushed = [];
+    return {
+      pushed,
+      threads: [],
+      _editingTarget: "target",
+      _pushThread(id, target, opts) {
+        pushed.push(id);
+        // A newly pushed monitor thread becomes live immediately.
+        this.threads.push({ topBlock: id, target, status: 0, updateMonitor: !!(opts && opts.updateMonitor) });
+      },
+    };
+  };
+
+  for (const scenario of scenarios) {
+    const expected = makeRuntime();
+    const actual = makeRuntime();
+    expected.threads = scenario.threads.map((t) => ({ ...t }));
+    actual.threads = scenario.threads.map((t) => ({ ...t }));
+
+    // Expected: original per-call scan.
+    for (const id of scenario.requested) {
+      originalAddMonitorScript.call(expected, id, "target");
+    }
+
+    // Actual: patched, with the once-per-tick set the runtime builds.
+    let knownRunning;
+    for (const id of scenario.requested) {
+      if (knownRunning === undefined) {
+        knownRunning = new Set();
+        for (const thread of actual.threads) {
+          if (thread.updateMonitor && thread.status !== 4) knownRunning.add(thread.topBlock);
+        }
+      }
+      addMonitorScript.call(actual, id, "target", knownRunning);
+    }
+
+    assert.deepEqual(
+      actual.pushed,
+      expected.pushed,
+      `${scenario.name}: pushed monitor threads differ`
+    );
+  }
+});
+
+test("drawable uniforms are copied once per draw, not three times", () => {
+  const source = read(scaffoldMin);
+  const start = source.indexOf("      const drawable = this._allDrawables[drawableID];");
+  assert.notEqual(start, -1);
+  const block = source.slice(start, source.indexOf("      // Hidden drawables", start));
+
+  // The transform must still be refreshed before the viewport test...
+  assert.ok(
+    block.includes("if (drawable.transformBeforeCheckViewport()) drawable.getUniforms();"),
+    "transform should still be refreshed before inViewport()"
+  );
+  assert.ok(block.includes("drawable.inViewport("), "viewport test must remain");
+  // ...but no uniforms should be copied in this pre-pass.
+  assert.ok(
+    !block.includes("Object.assign(uniforms"),
+    "the pre-pass must not copy uniforms into the loop-local object"
+  );
+  // The single copy after the viewport test is still present.
+  assert.ok(
+    source.includes(
+      "Object.assign(uniforms, drawable.skin.getUniforms(drawableScale), drawable.getUniforms());"
+    ),
+    "the real uniform copy must remain"
+  );
+});
+
+test("texture filter caching keys on every input to useNearest", () => {
+  const source = read(scaffoldMin);
+  const start = source.indexOf("      if (uniforms.u_skin) {");
+  assert.notEqual(start, -1);
+  const block = source.slice(start, source.indexOf("      twgl.setUniforms(currentShader, uniforms);", start));
+
+  // SVGSkin.useNearest reads direction, enabled effects and both scale axes.
+  for (const field of ["direction", "effects", "scaleX", "scaleY", "mode"]) {
+    assert.ok(
+      block.includes(`${field}:`),
+      `filter cache should record ${field} so a rotation cannot keep a stale mode`
+    );
+  }
+  // Pen skins redraw into their texture, so they must bypass the cache.
+  assert.ok(
+    block.includes("if (drawable.skin._framebuffer)"),
+    "pen skins must skip the cache"
+  );
+});
+
+test("the draw loop reads the internal scale vector instead of allocating", () => {
+  const source = read(scaffoldMin);
+  assert.ok(
+    source.includes(": drawable._scale;"),
+    "the no-rescale path should hand back the internal vector, not a fresh array"
+  );
+  assert.ok(
+    !source.includes(": drawable.scale;"),
+    "the allocating scale getter should no longer be used in the draw loop"
+  );
+});

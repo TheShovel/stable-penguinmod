@@ -240455,18 +240455,12 @@ class RenderWebGL extends EventEmitter {
       const uniforms = {};
       if (!this.renderOffscreen && drawable.uniformApplied) {
         if (drawMode === ShaderManager.DRAW_MODE.default && drawable.skin) {
-          // If rotationCenterDirty or skinScaleDirty is dirty, then set _calculateTransform first
-          // because _rotationAdjusted and _skinScale    needs to call _calculateTransform before using
-          let uniformHasBeenSet = false;
-          if (drawable.transformBeforeCheckViewport()) {
-            Object.assign(uniforms, drawable.getUniforms());
-            uniformHasBeenSet = true;
-          }
+          // inViewport() reads _rotationAdjusted and _skinScale, which are only
+          // current once the transform maths has run. Refresh the transform when
+          // it is known to be stale, but copy nothing here: the single copy
+          // below supersedes whatever this would have produced.
+          if (drawable.transformBeforeCheckViewport()) drawable.getUniforms();
           if (!drawable.inViewport(halfNativeSizeX, halfNativeSizeY)) continue;
-          // If unconfirm was not set before
-          if (!uniformHasBeenSet) Object.assign(uniforms, drawable.getUniforms());
-        } else {
-          Object.assign(uniforms, drawable.getUniforms());
         }
       }
 
@@ -240477,7 +240471,7 @@ class RenderWebGL extends EventEmitter {
       // drawableScale is the "framebuffer-pixel-space" scale of the drawable, as percentages of the drawable's
       // "native size" (so 100 = same as skin's "native size", 200 = twice "native size").
       // If the framebuffer dimensions are the same as the stage's "native" size, there's no need to calculate it.
-      const drawableScale = framebufferSpaceScaleDiffers ? [drawable.scale[0] * opts.framebufferWidth / this._nativeSize[0], drawable.scale[1] * opts.framebufferHeight / this._nativeSize[1]] : drawable.scale;
+      const drawableScale = framebufferSpaceScaleDiffers ? [drawable._scale[0] * opts.framebufferWidth / this._nativeSize[0], drawable._scale[1] * opts.framebufferHeight / this._nativeSize[1]] : drawable._scale;
       const drawableTransform = drawable.transform || [0, 0];
 
       // If the skin or texture isn't ready yet, skip it.
@@ -240509,9 +240503,35 @@ class RenderWebGL extends EventEmitter {
       // Apply extra uniforms after the Drawable's, to allow overwriting.
       if (opts.extraUniforms) Object.assign(uniforms, opts.extraUniforms);
       if (uniforms.u_skin) {
-        twgl.setTextureParameters(gl, uniforms.u_skin, {
-          minMag: drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR
-        });
+        const texture = uniforms.u_skin;
+        const filterMode = drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR;
+        // Pen skins redraw into their texture, so skip the cache entirely.
+        if (drawable.skin._framebuffer) {
+          twgl.setTextureParameters(gl, texture, {
+            minMag: filterMode
+          });
+        } else {
+          // Include every input useNearest() reads, not just the mode, so a
+          // rotation or effect change still updates the filter.
+          const filterCache = this._textureFilterCache || (this._textureFilterCache = new WeakMap());
+          const scaleX = drawableScale[0];
+          const scaleY = drawableScale[1];
+          const direction = drawable._direction;
+          const effects = drawable.enabledEffects;
+          const last = filterCache.get(texture);
+          if (last === undefined || last.mode !== filterMode || last.direction !== direction || last.effects !== effects || last.scaleX !== scaleX || last.scaleY !== scaleY) {
+            filterCache.set(texture, {
+              mode: filterMode,
+              direction: direction,
+              effects: effects,
+              scaleX: scaleX,
+              scaleY: scaleY
+            });
+            twgl.setTextureParameters(gl, texture, {
+              minMag: filterMode
+            });
+          }
+        }
       }
       twgl.setUniforms(currentShader, uniforms);
       twgl.drawBufferInfo(gl, this._bufferInfo, gl.TRIANGLES);
@@ -364770,22 +364790,44 @@ class Blocks {
    * @param {!object} runtime Runtime to run all blocks in.
    */
   runAllMonitored(runtime) {
-    if (this._cache._monitored === null) {
-      this._cache._monitored = Object.keys(this._blocks).filter(blockId => this.getBlock(blockId).isMonitored).map(blockId => {
-        const targetId = this.getBlock(blockId).targetId;
-        return {
-          blockId,
+    let monitored = this._cache._monitored;
+    if (monitored === null) {
+      const blocks = this._blocks;
+      const ids = Object.keys(blocks);
+      monitored = this._cache._monitored = [];
+      for (let i = 0; i < ids.length; i++) {
+        // One lookup per block instead of two, and no filter/map pair.
+        const block = blocks[ids[i]];
+        if (!block || !block.isMonitored) continue;
+        const targetId = block.targetId;
+        monitored.push({
+          blockId: ids[i],
           target: targetId ? runtime.getTargetById(targetId) : null
-        };
-      });
+        });
+      }
     }
-    const monitored = this._cache._monitored;
+    if (monitored.length === 0) return;
+    // Build the set of live monitor threads once, then every monitor does a
+    // single hash lookup instead of a scan of the whole thread list.
+    let knownRunning;
     for (let i = 0; i < monitored.length; i++) {
-      const {
-        blockId,
-        target
-      } = monitored[i];
-      runtime.addMonitorScript(blockId, target);
+      const entry = monitored[i];
+      if (entry.target === null) {
+        // No owning target: fall back to the original scan.
+        runtime.addMonitorScript(entry.blockId, entry.target);
+        continue;
+      }
+      if (knownRunning === undefined) {
+        knownRunning = new Set();
+        const threads = runtime.threads;
+        for (let t = 0; t < threads.length; t++) {
+          const thread = threads[t];
+          if (thread.updateMonitor && thread.status !== 4) {
+            knownRunning.add(thread.topBlock);
+          }
+        }
+      }
+      runtime.addMonitorScript(entry.blockId, entry.target, knownRunning);
     }
   }
 
@@ -368743,12 +368785,18 @@ class Runtime extends EventEmitter {
    * @param {!string} topBlockId ID of block that starts the script.
    * @param {?Target} optTarget target Target to run script on. If not supplied, uses editing target.
    */
-  addMonitorScript(topBlockId, optTarget) {
+  addMonitorScript(topBlockId, optTarget, knownRunning) {
     if (!optTarget) optTarget = this._editingTarget;
-    for (let i = 0; i < this.threads.length; i++) {
-      // Don't re-add the script if it's already running
-      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4 && this.threads[i].updateMonitor) {
-        return;
+    if (knownRunning !== undefined) {
+      // Caller already collected every live monitor thread this tick.
+      if (knownRunning.has(topBlockId)) return;
+      knownRunning.add(topBlockId);
+    } else {
+      for (let i = 0; i < this.threads.length; i++) {
+        // Don't re-add the script if it's already running
+        if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4 && this.threads[i].updateMonitor) {
+          return;
+        }
       }
     }
     // Otherwise add it.
@@ -369694,14 +369742,21 @@ class Runtime extends EventEmitter {
   requestUpdateMonitor(monitor) {
     const id = monitor.get('id');
     if (this._monitorState.has(id)) {
-      this._monitorState =
+      const existing = this._monitorState.get(id);
       // Use mergeWith here to prevent undefined values from overwriting existing ones
-      this._monitorState.set(id, this._monitorState.get(id).mergeWith((prev, next) => {
+      const merged = existing.mergeWith((prev, next) => {
         if (typeof next === 'undefined' || next === null) {
           return prev;
         }
         return next;
-      }, monitor));
+      }, monitor);
+      // Set only when something actually changed. Otherwise the OrderedMap keeps
+      // its identity and _step's equals() check short-circuits, so no
+      // MONITORS_UPDATE is emitted, no redux action is dispatched and React
+      // does not re-render the monitor overlay for an unchanged value.
+      if (!merged.equals(existing)) {
+        this._monitorState = this._monitorState.set(id, merged);
+      }
       return true;
     }
     return false;

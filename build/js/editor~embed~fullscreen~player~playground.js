@@ -13520,7 +13520,7 @@ const modes = {
   slider: _containers_slider_monitor_jsx__WEBPACK_IMPORTED_MODULE_10__["default"],
   list: _containers_list_monitor_jsx__WEBPACK_IMPORTED_MODULE_11__["default"]
 };
-const MonitorComponent = props => /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default.a.createElement(react_contextmenu__WEBPACK_IMPORTED_MODULE_5__["ContextMenuTrigger"]
+const MonitorComponentImpl = props => /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default.a.createElement(react_contextmenu__WEBPACK_IMPORTED_MODULE_5__["ContextMenuTrigger"]
 // TW: if export is defined, we always show it, even outside of the editor
 , {
   disable: !props.draggable && !props.onExport,
@@ -13606,10 +13606,34 @@ MonitorComponent.propTypes = {
   onSetModeToSlider: prop_types__WEBPACK_IMPORTED_MODULE_2___default.a.func,
   onSliderPromptOpen: prop_types__WEBPACK_IMPORTED_MODULE_2___default.a.func
 };
-MonitorComponent.defaultProps = {
+MonitorComponentImpl.defaultProps = {
   category: 'extension',
   mode: 'default'
 };
+// Keep the exported name pointing at a memoised wrapper. React.memo does not
+// exist in 16.4, so this is the equivalent: shallow-compare props and skip the
+// render when nothing changed. <MonitorList> re-creates every <Monitor> element
+// on each parent render, and the monitors map changes on every VM tick, so
+// without this the overlay re-renders at the frame rate.
+const MonitorComponent = class extends react__WEBPACK_IMPORTED_MODULE_0___default.a.Component {
+  shouldComponentUpdate(nextProps) {
+    const prev = this.props;
+    if (prev === nextProps) return false;
+    const prevKeys = Object.keys(prev);
+    if (prevKeys.length !== Object.keys(nextProps).length) return true;
+    for (let i = 0; i < prevKeys.length; i++) {
+      const key = prevKeys[i];
+      if (prev[key] !== nextProps[key]) return true;
+    }
+    return false;
+  }
+  render() {
+    return react__WEBPACK_IMPORTED_MODULE_0___default.a.createElement(MonitorComponentImpl, this.props);
+  }
+};
+MonitorComponent.categories = MonitorComponentImpl.categories;
+MonitorComponent.propTypes = MonitorComponentImpl.propTypes;
+MonitorComponent.defaultProps = MonitorComponentImpl.defaultProps;
 
 
 /***/ }),

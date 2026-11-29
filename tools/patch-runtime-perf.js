@@ -242,6 +242,200 @@ const THREAD_FIELD_OLD = `    /**
 `;
 const THREAD_FIELD_NEW = ``;
 
+// ── Monitor scripts: one scan per tick instead of one per monitor ─────────
+// `_pushMonitors` runs every tick and calls `addMonitorScript` for each visible
+// monitor. That method re-scanned the entire thread list for each monitor, so
+// the tick cost was O(monitors x threads). The dedupe only needs to know which
+// monitor top blocks already have a live thread, and that set can be built once
+// per tick from the thread list. Both happen inside one synchronous pass, so
+// this is exactly equivalent to the per-monitor scan.
+const ADD_MONITOR_OLD = `  addMonitorScript(topBlockId, optTarget) {
+    if (!optTarget) optTarget = this._editingTarget;
+    for (let i = 0; i < this.threads.length; i++) {
+      // Don't re-add the script if it's already running
+      if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4 && this.threads[i].updateMonitor) {
+        return;
+      }
+    }
+    // Otherwise add it.
+    this._pushThread(topBlockId, optTarget, {
+      updateMonitor: true
+    });
+  }`;
+const ADD_MONITOR_NEW = `  addMonitorScript(topBlockId, optTarget, knownRunning) {
+    if (!optTarget) optTarget = this._editingTarget;
+    if (knownRunning !== undefined) {
+      // Caller already collected every live monitor thread this tick.
+      if (knownRunning.has(topBlockId)) return;
+      knownRunning.add(topBlockId);
+    } else {
+      for (let i = 0; i < this.threads.length; i++) {
+        // Don't re-add the script if it's already running
+        if (this.threads[i].topBlock === topBlockId && this.threads[i].status !== 4 && this.threads[i].updateMonitor) {
+          return;
+        }
+      }
+    }
+    // Otherwise add it.
+    this._pushThread(topBlockId, optTarget, {
+      updateMonitor: true
+    });
+  }`;
+
+// `runAllMonitored` called `getBlock(blockId)` twice per monitored block while
+// building its cache, and destructured every entry on every tick. Cache the
+// resolved target alongside the id and walk the cached objects directly.
+const RUN_MONITORED_OLD = `  runAllMonitored(runtime) {
+    if (this._cache._monitored === null) {
+      this._cache._monitored = Object.keys(this._blocks).filter(blockId => this.getBlock(blockId).isMonitored).map(blockId => {
+        const targetId = this.getBlock(blockId).targetId;
+        return {
+          blockId,
+          target: targetId ? runtime.getTargetById(targetId) : null
+        };
+      });
+    }
+    const monitored = this._cache._monitored;
+    for (let i = 0; i < monitored.length; i++) {
+      const {
+        blockId,
+        target
+      } = monitored[i];
+      runtime.addMonitorScript(blockId, target);
+    }
+  }`;
+const RUN_MONITORED_NEW = `  runAllMonitored(runtime) {
+    let monitored = this._cache._monitored;
+    if (monitored === null) {
+      const blocks = this._blocks;
+      const ids = Object.keys(blocks);
+      monitored = this._cache._monitored = [];
+      for (let i = 0; i < ids.length; i++) {
+        // One lookup per block instead of two, and no filter/map pair.
+        const block = blocks[ids[i]];
+        if (!block || !block.isMonitored) continue;
+        const targetId = block.targetId;
+        monitored.push({
+          blockId: ids[i],
+          target: targetId ? runtime.getTargetById(targetId) : null
+        });
+      }
+    }
+    if (monitored.length === 0) return;
+    // Build the set of live monitor threads once, then every monitor does a
+    // single hash lookup instead of a scan of the whole thread list.
+    let knownRunning;
+    for (let i = 0; i < monitored.length; i++) {
+      const entry = monitored[i];
+      if (entry.target === null) {
+        // No owning target: fall back to the original scan.
+        runtime.addMonitorScript(entry.blockId, entry.target);
+        continue;
+      }
+      if (knownRunning === undefined) {
+        knownRunning = new Set();
+        const threads = runtime.threads;
+        for (let t = 0; t < threads.length; t++) {
+          const thread = threads[t];
+          if (thread.updateMonitor && thread.status !== 4) {
+            knownRunning.add(thread.topBlock);
+          }
+        }
+      }
+      runtime.addMonitorScript(entry.blockId, entry.target, knownRunning);
+    }
+  }`;
+
+// ── Renderer: replay drawable uniforms once per drawable ──────────────────
+// Every drawable copied its uniforms into a fresh object up to three times per
+// draw: conditionally before the viewport test, again after it, then a third
+// time merged with the skin uniforms. Only the last copy was ever used. The
+// first pass existed so `inViewport` could read a freshly calculated transform,
+// so keep that calculation (when dirty) but copy the uniforms exactly once.
+const DRAWABLE_UNIFORMS_OLD = `      const drawable = this._allDrawables[drawableID];
+      const uniforms = {};
+      if (!this.renderOffscreen && drawable.uniformApplied) {
+        if (drawMode === ShaderManager.DRAW_MODE.default && drawable.skin) {
+          // If rotationCenterDirty or skinScaleDirty is dirty, then set _calculateTransform first
+          // because _rotationAdjusted and _skinScale    needs to call _calculateTransform before using
+          let uniformHasBeenSet = false;
+          if (drawable.transformBeforeCheckViewport()) {
+            Object.assign(uniforms, drawable.getUniforms());
+            uniformHasBeenSet = true;
+          }
+          if (!drawable.inViewport(halfNativeSizeX, halfNativeSizeY)) continue;
+          // If unconfirm was not set before
+          if (!uniformHasBeenSet) Object.assign(uniforms, drawable.getUniforms());
+        } else {
+          Object.assign(uniforms, drawable.getUniforms());
+        }
+      }`;
+const DRAWABLE_UNIFORMS_NEW = `      const drawable = this._allDrawables[drawableID];
+      const uniforms = {};
+      if (!this.renderOffscreen && drawable.uniformApplied) {
+        if (drawMode === ShaderManager.DRAW_MODE.default && drawable.skin) {
+          // inViewport() reads _rotationAdjusted and _skinScale, which are only
+          // current once the transform maths has run. Refresh the transform when
+          // it is known to be stale, but copy nothing here: the single copy
+          // below supersedes whatever this would have produced.
+          if (drawable.transformBeforeCheckViewport()) drawable.getUniforms();
+          if (!drawable.inViewport(halfNativeSizeX, halfNativeSizeY)) continue;
+        }
+      }`;
+
+// ── Renderer: set texture filtering only when it changes ──────────────────
+// Every drawable called setTextureParameters, issuing two gl.texParameteri
+// calls on every draw even when the filter was already correct.
+//
+// The filter cannot be cached on texture identity alone: SVGSkin.useNearest
+// also depends on the drawable's direction, its enabled effects and the
+// display scale, so a sprite that merely rotates has to switch modes while
+// keeping the same texture. Cache the full input tuple instead and skip the GL
+// calls only when every input is unchanged.
+const TEX_FILTER_OLD = `      if (uniforms.u_skin) {
+        twgl.setTextureParameters(gl, uniforms.u_skin, {
+          minMag: drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR
+        });
+      }`;
+const TEX_FILTER_NEW = `      if (uniforms.u_skin) {
+        const texture = uniforms.u_skin;
+        const filterMode = drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR;
+        // Pen skins redraw into their texture, so skip the cache entirely.
+        if (drawable.skin._framebuffer) {
+          twgl.setTextureParameters(gl, texture, {
+            minMag: filterMode
+          });
+        } else {
+          // Include every input useNearest() reads, not just the mode, so a
+          // rotation or effect change still updates the filter.
+          const filterCache = this._textureFilterCache || (this._textureFilterCache = new WeakMap());
+          const scaleX = drawableScale[0];
+          const scaleY = drawableScale[1];
+          const direction = drawable._direction;
+          const effects = drawable.enabledEffects;
+          const last = filterCache.get(texture);
+          if (last === undefined || last.mode !== filterMode || last.direction !== direction || last.effects !== effects || last.scaleX !== scaleX || last.scaleY !== scaleY) {
+            filterCache.set(texture, {
+              mode: filterMode,
+              direction: direction,
+              effects: effects,
+              scaleX: scaleX,
+              scaleY: scaleY
+            });
+            twgl.setTextureParameters(gl, texture, {
+              minMag: filterMode
+            });
+          }
+        }
+      }`;
+
+// ── Renderer: stop allocating a scale array per drawable per frame ────────
+// `drawable.scale` is a getter that returns a brand new `[x, y]` array. The
+// draw loop read it once per drawable, so a full stage allocated one array per
+// sprite per frame just to read two numbers. Read the internal vector instead.
+const SCALE_GETTER_OLD = `      const drawableScale = framebufferSpaceScaleDiffers ? [drawable.scale[0] * opts.framebufferWidth / this._nativeSize[0], drawable.scale[1] * opts.framebufferHeight / this._nativeSize[1]] : drawable.scale;`;
+const SCALE_GETTER_NEW = `      const drawableScale = framebufferSpaceScaleDiffers ? [drawable._scale[0] * opts.framebufferWidth / this._nativeSize[0], drawable._scale[1] * opts.framebufferHeight / this._nativeSize[1]] : drawable._scale;`;
+
 function replaceExactlyOnce(source, from, to, label, guard) {
   if (guard && source.includes(guard)) return { source, applied: false };
   const count = source.split(from).length - 1;
@@ -389,6 +583,32 @@ const PATCHES = [
   { name: "remove glow: retireThread reset", from: RETIRE_GLOW_OLD, to: RETIRE_GLOW_NEW },
   { name: "remove glow: stopThisScript reset", from: STOPTHIS_GLOW_OLD, to: STOPTHIS_GLOW_NEW },
   { name: "remove glow: Thread field", from: THREAD_FIELD_OLD, to: THREAD_FIELD_NEW },
+  // ── Deeper VM / renderer work ──────────────────────────────────────────
+  {
+    name: "monitor script dedupe via threadMap",
+    from: ADD_MONITOR_OLD,
+    to: ADD_MONITOR_NEW,
+  },
+  {
+    name: "monitor resolve without allocations",
+    from: RUN_MONITORED_OLD,
+    to: RUN_MONITORED_NEW,
+  },
+  {
+    name: "drawable scale without allocation",
+    from: SCALE_GETTER_OLD,
+    to: SCALE_GETTER_NEW,
+  },
+  {
+    name: "drawable uniforms replayed once",
+    from: DRAWABLE_UNIFORMS_OLD,
+    to: DRAWABLE_UNIFORMS_NEW,
+  },
+  {
+    name: "texture filter only on change",
+    from: TEX_FILTER_OLD,
+    to: TEX_FILTER_NEW,
+  },
 ];
 
 function patchFile(file) {

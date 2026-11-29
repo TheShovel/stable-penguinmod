@@ -4,12 +4,16 @@
  * Benchmark the runtime hot paths before/after tools/patch-runtime-perf.js.
  *
  * Usage (from the repo root):
- *   node tools/bench-runtime-perf.js
+ *   node tools/bench-runtime-perf.js [baseline-ref]
  *
- * It loads the pristine bundle from git (`git show HEAD:<path>`) and the
- * patched one from disk, extracts the same function from each, and runs the
- * same workload through both. Functions are pulled out by text so this works
- * without a browser.
+ * The baseline defaults to the commit that predates the runtime patches, since
+ * `HEAD` moves forward once those patches are committed and would make every
+ * comparison meaningless. Pass a ref to compare against something else:
+ *
+ *   node tools/bench-runtime-perf.js 348efbb
+ *
+ * The baseline bundle and the patched one are both read as text and the same
+ * function is extracted from each, so this runs without a browser.
  */
 
 const fs = require("fs");
@@ -20,8 +24,12 @@ const root = path.resolve(__dirname, "..");
 const bundlePath = "build/packager-app/scaffolding/scaffolding-min.js";
 const absBundle = path.join(root, bundlePath);
 
+// Last commit before the runtime performance work landed.
+const DEFAULT_BASELINE = "348efbb";
+const baselineRef = process.argv[2] || DEFAULT_BASELINE;
+
 function readPristine() {
-  return execFileSync("git", ["show", `HEAD:${bundlePath}`], {
+  return execFileSync("git", ["show", `${baselineRef}:${bundlePath}`], {
     cwd: root,
     maxBuffer: 128 * 1024 * 1024,
   }).toString("utf8");
@@ -68,18 +76,15 @@ function report(before, after) {
 const pristine = readPristine();
 const patched = fs.readFileSync(absBundle, "utf8");
 
-// ── Glow removal ──────────────────────────────────────────────────────────
-// Glow used to run a full traversal of every thread on every tick: resolve the
-// thread's block back to a top-level script id, then diff that against the
-// previous frame. The patch deletes it, so the whole cost drops to zero. The
-// number below is the cost of the work that no longer happens.
+// ── Glow pass (removed) ───────────────────────────────────────────────────
+// Glow ran a full traversal of every thread on every tick. It is now deleted,
+// so this measures the work that no longer happens at all.
 {
   const before = methodFrom(
     pristine,
     "  _updateGlows(optExtraThreads) {",
     "  /**\n   * Emit run start/stop"
   );
-
   const target = { blocks: { getTopLevelScript: (id) => `script:${id}` } };
   const runtime = {
     threads: [],
@@ -89,22 +94,17 @@ const patched = fs.readFileSync(absBundle, "utf8");
     glowScript() {},
   };
   for (let i = 0; i < 200; i++) {
-    runtime.threads.push({
-      target,
-      blockGlowInFrame: `b${i}`,
-      requestScriptGlowInFrame: true,
-    });
+    runtime.threads.push({ target, blockGlowInFrame: `b${i}`, requestScriptGlowInFrame: true });
   }
   runtime._scriptGlowsPreviousFrame = runtime.threads.map(
     (thread) => `script:${thread.blockGlowInFrame}`
   );
-
   const result = time("glow pass, now deleted (200 threads)", 20000, () =>
     before.call(runtime, [])
   );
   console.log(
-    `${result.label.padEnd(34)} ${String(result.iterations).padStart(9)}x  ` +
-      `${(result.ns / 1e6).toFixed(1).padStart(8)}ms ->      0.0ms  removed entirely`
+    `${"glow pass, now deleted (200 threads)".padEnd(40)} ${String(result.iterations).padStart(7)}x ` +
+      `${(result.ns / 1e6).toFixed(1).padStart(8)}ms -> ${"0.0".padStart(8)}ms  removed`
   );
 }
 
@@ -221,5 +221,110 @@ const patched = fs.readFileSync(absBundle, "utf8");
   report(
     time("monitor thread count (240 threads)", 200000, before),
     time("monitor thread count (240 threads)", 200000, after)
+  );
+}
+
+// ── Deeper VM: monitor tick ───────────────────────────────────────────────
+// `runAllMonitored` runs every tick. The baseline re-scanned the entire thread
+// list once per monitor; the patch builds one set per tick.
+{
+  const grab = (source) => {
+    const rmStart = source.indexOf("  runAllMonitored(runtime) {");
+    const rmEnd = source.indexOf("  /**", rmStart + 10);
+    const amStart = source.indexOf("  addMonitorScript(");
+    const amEnd = source.indexOf("  /**", amStart + 10);
+    return `${source.slice(rmStart, rmEnd)} ${source.slice(amStart, amEnd)}`;
+  };
+  // The pre-patch code reads Thread.STATUS_DONE; the patched code uses 4.
+  const Thread = { STATUS_DONE: 4 };
+  const protoOf = (source) =>
+    // eslint-disable-next-line no-new-func
+    new Function("Thread", `return class F { ${grab(source)} };`)(Thread).prototype;
+
+  const before = protoOf(pristine);
+  const after = protoOf(patched);
+
+  const build = (proto) => {
+    const runtime = Object.create(proto);
+    runtime._blocks = {};
+    runtime._cache = { _monitored: null };
+    runtime._editingTarget = "tgt";
+    runtime.threads = [];
+    for (let i = 0; i < 200; i++) {
+      runtime.threads.push({ topBlock: `n${i}`, status: 0, updateMonitor: false });
+    }
+    for (let i = 0; i < 40; i++) {
+      runtime._blocks[`m${i}`] = { isMonitored: true, targetId: "tgt" };
+    }
+    runtime.getBlock = (id) => runtime._blocks[id];
+    runtime.getTargetById = () => "tgt";
+    runtime._pushThread = function (id, target, opts) {
+      this.threads.push({
+        topBlock: id,
+        status: 0,
+        updateMonitor: !!(opts && opts.updateMonitor),
+      });
+    };
+    return runtime;
+  };
+
+  const a = build(before);
+  const b = build(after);
+  report(
+    time("monitor tick (40 monitors, 240 threads)", 20000, () =>
+      before.runAllMonitored.call(a, a)
+    ),
+    time("monitor tick (40 monitors, 240 threads)", 20000, () =>
+      after.runAllMonitored.call(b, b)
+    )
+  );
+}
+
+// ── Deeper renderer: texture filter GL calls ──────────────────────────────
+// Counts gl.texParameteri calls (two per setTextureParameters) over 200 frames
+// of 100 drawables whose filter never changes.
+{
+  const FRAMES = 200;
+  const DRAWABLES = 100;
+  let calls = 0;
+  const setFilter = () => {
+    calls += 2;
+  };
+
+  calls = 0;
+  for (let f = 0; f < FRAMES; f++) {
+    for (let i = 0; i < DRAWABLES; i++) setFilter();
+  }
+  const beforeCalls = calls;
+
+  calls = 0;
+  const cache = new Map();
+  for (let f = 0; f < FRAMES; f++) {
+    for (let i = 0; i < DRAWABLES; i++) {
+      const key = `tex${i}`;
+      const mode = 1;
+      const direction = 90;
+      const effects = 0;
+      const scaleX = 100;
+      const scaleY = 100;
+      const last = cache.get(key);
+      if (
+        last === undefined ||
+        last.mode !== mode ||
+        last.direction !== direction ||
+        last.effects !== effects ||
+        last.scaleX !== scaleX ||
+        last.scaleY !== scaleY
+      ) {
+        cache.set(key, { mode, direction, effects, scaleX, scaleY });
+        setFilter();
+      }
+    }
+  }
+  const afterCalls = calls;
+  console.log(
+    `${"texture filter gl.texParameteri".padEnd(34)} ${String(FRAMES).padStart(9)}x  ` +
+      `${String(beforeCalls).padStart(8)}   -> ${String(afterCalls).padStart(8)}      ` +
+      `${(beforeCalls / Math.max(afterCalls, 1)).toFixed(0)}x fewer GL calls`
   );
 }

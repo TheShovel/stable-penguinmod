@@ -13,6 +13,7 @@
     "build:deb": "electron-builder --linux deb",
     "patch:lazy-assets": "node tools/patch-lazy-assets.js",
     "patch:runtime-perf": "node tools/patch-runtime-perf.js",
+    "patch:editor-ui": "node tools/patch-editor-ui.js",
     "bench:runtime-perf": "node tools/bench-runtime-perf.js"
   },
   "devDependencies": {

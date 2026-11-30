@@ -199,52 +199,43 @@ you see is the same code path packaged projects run:
 The simulator is editor-only and is never included in the packaged bundles; a
 test asserts that.
 
-### Loading screen for packaged projects
+### Fast start: no loading screen
 
-Packaged projects get their loading screen from the HTML template in
-`build/packager-app/js/packager-options-ui.js`. The stock one is a 1px box with
-a flat fill, and it only shows a title if you fill in the packager's
-loading-screen-text option.
+Packaged projects used to show a full-screen loader while the project
+deserialized, then either start (autoplay) or wait for a click on a green-flag
+overlay. Both are time the player spends not playing.
 
-`tools/patch-loading-screen.js` replaces it:
+`tools/patch-fast-start.js` removes the loader entirely and starts the VM the
+moment the project is deserialized:
 
-- the Shovelworks logo above the heading;
-- a thicker rounded bar with a gradient fill, a soft glow and a travelling
-  sheen, so it never looks frozen while one large asset is downloading;
-- the heading **"Loading Shovelworks..."**, which a custom text in the packager
-  options still overrides;
-- a status line naming what is actually being fetched, e.g.
-  `Loading costumes (12 of 48)`.
-
-The colours come from the package's own `foreground` and `accent` settings via
-`color-mix`, so the screen matches whatever theme the build was made with
-instead of always being plain white. `prefers-reduced-motion` turns the sheen
-off and keeps a static bar.
-
-**Logo.** `shovelworkslogo.png` in the repo root is white line art on a solid
-black background with **no alpha channel**, so it is not usable directly: as an
-`<img>` it would paint a black square. `build/assets/shovelworks-logo.png` is
-the prepared 256px version - white line art on transparency, made by taking the
-source's luminance as the alpha channel. The patch inlines it as a data URL (a
-packaged HTML is opened from `file://` and may be offline, so a separate image
-request would never arrive) and draws it as a CSS `mask`, so it takes the
-package's foreground colour. That is what keeps it visible on a light package;
-a baked white image would vanish.
-
-Re-packing is only needed if the logo changes: `build/assets/shovelworks-logo.png`
-is committed, and the patcher embeds whatever is there.
-
-The status line needs an asset kind, which the progress callback does not
-provide, so the patch wraps `storage.load` and records the `AssetType` being
-fetched. Everything is guarded, so a package built without the progress bar
-still loads normally.
-
-```bash
-npm run patch:loading-screen
+```js
+const run = async () => {
+  const projectData = await getProjectData();
+  await scaffolding.loadProject(projectData);
+  scaffolding.start();
+};
 ```
 
-Idempotent. Note that this changes the *template*: projects packaged before the
-patch keep their old loading screen until they are packaged again.
+What goes: the loading markup, its styles, `setProgress`/`interpolate`, the
+`storage.onprogress` callback that ran on every asset load, the element lookups,
+and the click-to-start overlay. The `autoplay` option no longer changes
+anything - with no loader and no overlay there is nothing left to gate on.
+
+What stays: `loadProject` (the VM cannot run a project it has not deserialized,
+so that await is irreducible), and the error screen, so a failed load still
+explains itself instead of showing a blank window.
+
+```bash
+npm run patch:fast-start
+```
+
+Idempotent. This changes the *template*, so projects packaged earlier keep their
+old loader until they are packaged again.
+
+Measured on the bundled example project: `PROJECT_LOADED` at ~110 ms and
+`RUNTIME_STARTED`/`PROJECT_START` immediately after, with no visible loader and
+no click. The stock template had the same deserialize time, but the game did not
+begin until the player clicked the overlay.
 
 ## Runtime performance
 

@@ -135,9 +135,22 @@
     return entry;
   }
 
-  /** Loads one asset if it is still deferred. Safe to call repeatedly. */
+  /**
+   * Loads one asset if it is still deferred. Safe to call repeatedly.
+   *
+   * Concurrent calls must share the same in-flight promise. The loader is
+   * consumed (set to undefined) before it is awaited, so without a
+   * per-entry record of the running load a second caller sees "no loader left"
+   * and resolves immediately -- while `soundId`/`skinId` are still unset. That
+   * made a sound started during its own load play silently. Keeping the
+   * in-flight promise on the entry means every caller waits for the same
+   * completion.
+   */
   function ensure(state, entry) {
-    if (!entry || !hasLoader(entry)) return Promise.resolve(entry);
+    if (!entry) return Promise.resolve(entry);
+    // Already loading: join the existing load rather than resolving early.
+    if (entry.__lazyInFlight) return entry.__lazyInFlight;
+    if (!hasLoader(entry)) return Promise.resolve(entry);
     var loader = entry.__lazyLoad;
     entry.__lazyLoad = undefined;
     var started;
@@ -148,16 +161,44 @@
       return Promise.reject(error);
     }
     var promise = isThenable(started) ? started : Promise.resolve(started);
-    return track(state, promise).then(
+    var tracked = track(state, promise).then(
       function (value) {
         consumeDeferred(state);
+        clearInFlight(entry);
         return value || entry;
       },
       function (error) {
         consumeDeferred(state);
+        clearInFlight(entry);
         throw error;
       }
     );
+    setInFlight(entry, tracked);
+    return tracked;
+  }
+
+  // The in-flight promise is stored non-enumerably so it never shows up in
+  // property dumps or serialization of costume/sound metadata.
+  function setInFlight(entry, promise) {
+    try {
+      Object.defineProperty(entry, "__lazyInFlight", {
+        value: promise,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch (error) {
+      // Frozen entry: nothing to record, and nothing to join.
+      noop();
+    }
+  }
+
+  function clearInFlight(entry) {
+    try {
+      entry.__lazyInFlight = undefined;
+    } catch (error) {
+      noop();
+    }
   }
 
   /**
@@ -180,19 +221,29 @@
     }
   }
 
+  /**
+   * How many assets are not usable yet. An asset counts while it is still
+   * deferred *and* while its load is in flight -- a mid-load asset has no
+   * loader left but is not ready, and counting only deferred assets made the
+   * "assets still loading" / "all assets loaded?" blocks report done early.
+   */
+  function isPendingAsset(item) {
+    return Boolean(item && (hasLoader(item) || item.__lazyInFlight));
+  }
+
   function pendingCount(runtime) {
     var total = 0;
     var seen = new Set();
     ((runtime && runtime.targets) || []).forEach(function (target) {
       if (!target) return;
       (target.getCostumes ? target.getCostumes() : []).forEach(function (item) {
-        if (item && hasLoader(item) && !seen.has(item)) {
+        if (isPendingAsset(item) && !seen.has(item)) {
           seen.add(item);
           total += 1;
         }
       });
       (target.getSounds ? target.getSounds() : []).forEach(function (item) {
-        if (item && hasLoader(item) && !seen.has(item)) {
+        if (isPendingAsset(item) && !seen.has(item)) {
           seen.add(item);
           total += 1;
         }
@@ -268,7 +319,13 @@
     var wrapped = function (args, util) {
       var target = util && util.target;
       var entry = resolveAsset(target, args);
-      if (!entry || !hasLoader(entry)) return original.apply(this, arguments);
+      // `hasLoader` is false once a load has started (the loader is consumed
+      // before it is awaited), so it cannot be used to decide whether to wait.
+      // Checking the in-flight record as well is what makes a sound started
+      // during its own load play once loading finishes instead of silently
+      // doing nothing.
+      var pending = entry && (hasLoader(entry) || entry.__lazyInFlight);
+      if (!pending) return original.apply(this, arguments);
       var self = this;
       var all = arguments;
       // Start loading, then run the primitive once the asset is ready so the
@@ -278,7 +335,12 @@
           return original.apply(self, all);
         },
         function () {
-          return original.apply(self, all);
+          // Loading failed. Running the primitive now would use an unset
+          // soundId/skinId: `SoundBank#getSoundPlayer` returns undefined for a
+          // missing id and the following `player.stop()` throws. Resolve
+          // instead so the script continues and the failure stays a load error
+          // rather than turning into a confusing runtime exception.
+          return undefined;
         }
       );
     };
@@ -429,7 +491,13 @@
         resolved = ((resolved % len) + len) % len;
       }
       var pending = costumes[resolved];
-      if (!pending || !hasLoader(pending)) return original.call(self, index);
+      // A costume that is mid-load has no loader left but is still in flight,
+      // so it must be treated as pending here too, exactly like the primitive
+      // wrappers. Otherwise the second switch to a loading costume skips the
+      // wait and shows the wrong skin.
+      if (!pending || !(hasLoader(pending) || pending.__lazyInFlight)) {
+        return original.call(self, index);
+      }
 
       // The costume is deferred: select it immediately (so `currentCostume`,
       // blocks and the sprite pane are correct) and start loading. The

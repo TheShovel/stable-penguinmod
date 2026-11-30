@@ -137,7 +137,9 @@
       var count = 0;
       originals().forEach(function (target) {
         entriesOf(target).forEach(function (entry) {
-          if (hasLoader(entry)) count += 1;
+          // Deferred *or* mid-load: a mid-load asset has no loader left but is
+          // not usable yet, so it still counts as pending.
+          if (hasLoader(entry) || entry.__lazyInFlight) count += 1;
         });
       });
       return count;
@@ -286,18 +288,26 @@
       return preloadTarget(target).then(function () {});
     };
 
+    // An asset that is mid-load has no loader left but is not ready yet, so
+    // "loaded?" must also treat the in-flight record as not-loaded. Otherwise
+    // the block reports true while the asset is still arriving and a script
+    // stops waiting too early.
+    function isLoaded(entry) {
+      return !hasLoader(entry) && !entry.__lazyInFlight;
+    }
+
     Extension.prototype.costumeLoaded = function (args, util) {
       var target = currentTarget(util);
       var entry = findCostume(target, args.NAME);
       if (!entry) return false;
-      return !hasLoader(entry);
+      return isLoaded(entry);
     };
 
     Extension.prototype.soundLoaded = function (args, util) {
       var target = currentTarget(util);
       var entry = findSound(target, args.NAME);
       if (!entry) return false;
-      return !hasLoader(entry);
+      return isLoaded(entry);
     };
 
     Extension.prototype.assetsLoading = function () {

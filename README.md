@@ -82,6 +82,26 @@ plays with no delay on the first hit. In the editor nothing is deferred, so the
 `loaded?` blocks report true and the preload blocks return immediately - projects
 behave identically in both places.
 
+Scripts do not have to call these blocks to be correct. `play sound`, `switch
+costume` and the other asset-touching blocks wait for a deferred asset to finish
+loading before they run, so a sound started on the first frame still plays.
+
+### Assets that are still loading
+
+A deferred asset has a loader attached; once that loader starts it is removed
+and the asset is *in flight* until it resolves. "Still loading" therefore means
+**deferred or in flight**, and every place that asks the question checks both:
+
+- the `play sound` / `switch costume` wrappers wait for a load already in
+  progress instead of running against an unset `soundId`/`skinId`;
+- concurrent plays join one shared load rather than each starting their own;
+- `assets still loading` and `all assets loaded?` count in-flight assets;
+- `costume [name] loaded?` / `sound [name] loaded?` report false while loading.
+
+Checking only for the pending loader was wrong: a second access during a load
+saw no loader and treated the asset as ready, which made a sound started during
+its own load play silently.
+
 ### How it works
 
 - `build/packager-app/scaffolding/lazy-assets.js` is the runtime shim. It is

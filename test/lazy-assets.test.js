@@ -599,3 +599,175 @@ test("a project using the Asset Loading blocks does not throw Unknown extension"
   }, "a project using the Asset Loading blocks should load");
   assert.ok(loaded.has("penguinAssetLoading"));
 });
+
+// Regression: a sound started before it finished loading never played.
+//
+// `ensure()` consumes the loader (sets `__lazyLoad = undefined`) before it
+// awaits, so a second call saw "no loader left" and resolved immediately. The
+// primitive then ran with an unset soundId, and SoundBank looked up a player
+// that did not exist yet -- audible silence. The primitive wrapper had the same
+// flaw in its guard (`hasLoader(entry)`), so it did not even wait.
+test("a sound started during its own load plays once it is ready", () => {
+  const win = loadShim();
+  const played = [];
+  const sprite = { name: "S", sounds: [{ name: "beep", md5: "a.wav" }], soundBank: {} };
+  const target = {
+    isOriginal: true,
+    sprite,
+    getSounds: () => sprite.sounds,
+    getCostumes: () => [],
+  };
+  const runtime = {
+    targets: [target],
+    isPackaged: true,
+    renderer: {},
+    _primitives: {
+      // Mirrors the real primitive: it reads soundId at call time.
+      sound_play: (args, util) => {
+        played.push(util.target.sprite.sounds[0].soundId);
+      },
+    },
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  runtime.lazyAssets.defer(
+    sprite.sounds[0],
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          sprite.sounds[0].soundId = "sid";
+          resolve();
+        }, 5);
+      })
+  );
+
+  return runtime._primitives
+    .sound_play({}, { target })
+    .then(() => {
+      assert.deepEqual(played, ["sid"], "the sound must play once loaded, never with a null id");
+    });
+});
+
+test("several plays during one load all wait for the same load", () => {
+  const win = loadShim();
+  const played = [];
+  const sprite = { name: "S", sounds: [{ name: "beep", md5: "a.wav" }], soundBank: {} };
+  const target = {
+    isOriginal: true,
+    sprite,
+    getSounds: () => sprite.sounds,
+    getCostumes: () => [],
+  };
+  const runtime = {
+    targets: [target],
+    isPackaged: true,
+    renderer: {},
+    _primitives: {
+      sound_play: (args, util) => {
+        played.push(util.target.sprite.sounds[0].soundId);
+      },
+    },
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  let loads = 0;
+  runtime.lazyAssets.defer(sprite.sounds[0], () => {
+    loads += 1;
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        sprite.sounds[0].soundId = "sid";
+        resolve();
+      }, 5);
+    });
+  });
+
+  return Promise.all([
+    runtime._primitives.sound_play({}, { target }),
+    runtime._primitives.sound_play({}, { target }),
+    runtime._primitives.sound_play({}, { target }),
+  ]).then(() => {
+    assert.equal(loads, 1, "the loader must run once");
+    assert.deepEqual(
+      played,
+      ["sid", "sid", "sid"],
+      "every play must wait for the shared load; none may run with a null id"
+    );
+  });
+});
+
+test("pending count includes assets that are mid-load", () => {
+  const win = loadShim();
+  const entry = { name: "sound1" };
+  const runtime = {
+    targets: [
+      { isOriginal: true, getCostumes: () => [], getSounds: () => [entry] },
+    ],
+    _primitives: {},
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  let finish;
+  runtime.lazyAssets.defer(
+    entry,
+    () =>
+      new Promise((resolve) => {
+        finish = () => {
+          entry.soundId = "sid";
+          resolve();
+        };
+      })
+  );
+
+  const loading = runtime.lazyAssets.ensure(entry);
+  // Mid-load: the loader is consumed, so a naive hasLoader check says "done".
+  assert.equal(entry.__lazyLoad, undefined, "loader is consumed when started");
+  assert.equal(runtime.lazyAssets.pending(), 1, "a mid-load asset still counts as pending");
+
+  finish();
+  return loading.then(() => {
+    assert.equal(runtime.lazyAssets.pending(), 0, "counts drop to zero once loaded");
+  });
+});
+
+test("costume and sound loaded? blocks report false while loading", () => {
+  const source = fs.readFileSync(extensionPath, "utf8");
+  // The blocks must consult the in-flight record as well as the pending loader.
+  assert.match(
+    source,
+    /function isLoaded\(entry\) \{\s*return !hasLoader\(entry\) && !entry\.__lazyInFlight;/,
+    "loaded? must treat a mid-load asset as not loaded"
+  );
+  assert.match(
+    source,
+    /if \(hasLoader\(entry\) \|\| entry\.__lazyInFlight\) count \+= 1;/,
+    "the fallback pending count must include mid-load assets"
+  );
+});
+
+test("a failed load does not run the primitive with an unset asset id", () => {
+  const win = loadShim();
+  const played = [];
+  const sprite = { name: "S", sounds: [{ name: "beep", md5: "a.wav" }], soundBank: {} };
+  const target = {
+    isOriginal: true,
+    sprite,
+    getSounds: () => sprite.sounds,
+    getCostumes: () => [],
+  };
+  const runtime = {
+    targets: [target],
+    isPackaged: true,
+    renderer: {},
+    _primitives: {
+      sound_play: (args, util) => {
+        played.push(util.target.sprite.sounds[0].soundId);
+      },
+    },
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+  runtime.lazyAssets.defer(sprite.sounds[0], () => Promise.reject(new Error("boom")));
+
+  return runtime._primitives.sound_play({}, { target }).then(() => {
+    assert.deepEqual(played, [], "a failed load must not play with a null id");
+  });
+});

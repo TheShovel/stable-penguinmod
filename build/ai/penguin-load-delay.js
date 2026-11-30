@@ -12,9 +12,27 @@
  * the behaviour, so what you test here is the same code path that ships.
  *
  * How it works: on the flag, each asset is marked deferred with a loader that
- * only waits. The shim's existing wrappers then hold the first play or costume
- * switch until that loader resolves. Nothing is unloaded or mutated, so turning
- * the toggle off restores instant access and the editor stays intact.
+ * only waits. A packaged build treats costumes and sounds differently, and so
+ * does this simulator:
+ *
+ *   Sounds  The play block itself waits for the asset, then plays. The shim's
+ *           primitive wrapper already does exactly that, so it is reused as is.
+ *
+ *   Costumes The costume switches *immediately* and only the image is withheld:
+ *           the drawable has its skin removed, so the sprite disappears for the
+ *           delay and then pops back in wearing the new costume. That is the
+ *           latency this simulation exists to show, and it is what a packaged
+ *           build does - Runtime#setCostume selects the costume and calls
+ *           updateDrawableSkinId at once, and the renderer skips drawables whose
+ *           skin is not ready.
+ *
+ * The costume primitives are deliberately *unwrapped* after the shim installs
+ * them. Letting the shim's wrapper wait would stall the "switch costume" block
+ * and the sprite would keep its old image until the wait finished - no pop-in at
+ * all, and a script stall that packaged builds never have.
+ *
+ * Nothing is unloaded or mutated, so turning the toggle off restores instant
+ * access and the editor stays intact.
  *
  * Editor only. Packaged builds never load this file.
  */
@@ -114,6 +132,12 @@
     var lazy = lazyApi(runtime);
     if (!lazy || typeof lazy.defer !== "function") return 0;
 
+    // Costumes must not stall their block, so stop the shim's primitive
+    // wrappers from waiting on them. Sounds keep their wrappers: a packaged
+    // build does hold the play block until the sound is ready.
+    unwrapCostumePrimitives(runtime);
+    armCostumePopIn(runtime);
+
     var assets = assetsOf(runtime);
     for (var i = 0; i < assets.length; i += 1) {
       var entry = assets[i];
@@ -136,6 +160,127 @@
     };
   }
 
+  /** The costume primitives the shim wraps, minus the reporting-only one. */
+  var COSTUME_PRIMITIVES = ["looks_switchcostumeto", "looks_nextcostume"];
+
+  /**
+   * Undo the shim's costume wrappers.
+   *
+   * The shim wraps `looks_switchcostumeto` / `looks_nextcostume` to await the
+   * asset before running the block. That is right for real loading, where there
+   * is genuinely nothing to show yet, but wrong for this simulation: waiting
+   * means the sprite keeps its old costume for the whole delay and then changes
+   * in one step. There is no visible pop-in and the script is stalled, neither of
+   * which happens in a packaged build.
+   */
+  function unwrapCostumePrimitives(runtime) {
+    var primitives = runtime && runtime._primitives;
+    if (!primitives) return;
+    for (var i = 0; i < COSTUME_PRIMITIVES.length; i += 1) {
+      var opcode = COSTUME_PRIMITIVES[i];
+      var current = primitives[opcode];
+      if (!current || !current.__lazyWrapped || !current.__lazyOriginal) continue;
+      primitives[opcode] = current.__lazyOriginal;
+    }
+  }
+
+  /**
+   * Withhold the image of a costume whose simulated load is still pending.
+   *
+   * The shim's own renderer hook hides a drawable when its skin is missing from
+   * the renderer, which is what happens in a packaged build. In the editor every
+   * skin is already uploaded, so that hook never fires. Suppressing on the
+   * *pending* flag instead reproduces the same visual result: the drawable loses
+   * its skin, `_drawThese` skips it, and the sprite pops back in when the wait
+   * finishes.
+   *
+   * Re-applying the costume is left to the shim's `setCostume` wrapper, which
+   * already selects at once and re-applies once the asset finishes loading.
+   */
+  function armCostumePopIn(runtime) {
+    var renderer = runtime && runtime.renderer;
+    if (!renderer || typeof renderer.updateDrawableSkinId !== "function") return;
+    if (renderer.updateDrawableSkinId.__pldSuppress) return;
+
+    var original = renderer.updateDrawableSkinId;
+    var wrapped = function (drawableID, skinId) {
+      if (pendingCostumeForSkin(runtime, skinId)) {
+        var drawable = this._allDrawables && this._allDrawables[drawableID];
+        if (drawable) {
+          drawable.skin = null;
+          if (typeof drawable.setTransformDirty === "function") {
+            drawable.setTransformDirty();
+          }
+          this.dirty = true;
+        }
+        return undefined;
+      }
+      return original.call(this, drawableID, skinId);
+    };
+    wrapped.__pldSuppress = true;
+    // Kept so restoreCurrentCostumes can bypass the suppression when the
+    // simulation is switched off; calling the wrapped version would withhold
+    // the skin again.
+    wrapped.__pldOriginal = original;
+    renderer.updateDrawableSkinId = wrapped;
+  }
+
+  /** The costume entry that owns `skinId`, if its simulated load is pending. */
+  function pendingCostumeForSkin(runtime, skinId) {
+    if (skinId === undefined || skinId === null) return null;
+    var targets = (runtime && runtime.targets) || [];
+    for (var t = 0; t < targets.length; t += 1) {
+      var costumes = targets[t] && targets[t].getCostumes ? targets[t].getCostumes() : [];
+      for (var c = 0; c < costumes.length; c += 1) {
+        var costume = costumes[c];
+        if (!costume || costume.skinId !== skinId) continue;
+        // Matched the costume: pending or not, this is the answer.
+        return costume.__lazyLoad || costume.__lazyInFlight ? costume : null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Hand each target its current costume's skin again.
+   *
+   * Used when the simulation is switched off: a skin withheld by
+   * `armCostumePopIn` is only restored by a fresh `updateDrawableSkinId`, so
+   * without this the sprite would stay invisible.
+   *
+   * `setCostume` cannot be used for this. The shim replaces it with a wrapper
+   * that returns early once the loader has been cleared, and my own deferral
+   * bookkeeping is cleared first, so it would run the no-op path and leave the
+   * drawable without a skin. Calling the renderer directly is what the original
+   * `setCostume` did anyway.
+   */
+  function restoreCurrentCostumes(runtime) {
+    var renderer = runtime && runtime.renderer;
+    if (!renderer || typeof renderer.updateDrawableSkinId !== "function") return;
+    // Use the unsuppressed version: the installed wrapper would withhold the
+    // skin again, which is the exact opposite of restoring it.
+    var apply = renderer.updateDrawableSkinId.__pldOriginal || renderer.updateDrawableSkinId;
+    var targets = (runtime && runtime.targets) || [];
+    var applied = false;
+    for (var t = 0; t < targets.length; t += 1) {
+      var target = targets[t];
+      if (!target || target.drawableID === undefined) continue;
+      var costumes = target.getCostumes ? target.getCostumes() : [];
+      if (!costumes.length) continue;
+      var index = target.currentCostume || 0;
+      if (index < 0 || index >= costumes.length) index = 0;
+      var costume = costumes[index];
+      if (!costume) continue;
+      try {
+        apply.call(renderer, target.drawableID, costume.skinId);
+        applied = true;
+      } catch (error) {
+        noop();
+      }
+    }
+    if (applied && runtime.requestRedraw) runtime.requestRedraw();
+  }
+
   /** Drop every simulated deferral so access is instant again. */
   function clearDeferrals(runtime) {
     var targets = runtime || state.runtime;
@@ -150,6 +295,10 @@
         noop();
       }
     }
+    // A suppressed skin is not restored by clearing the loader, so the sprite
+    // would stay invisible after turning the simulation off. Re-apply every
+    // target's current costume to hand the drawable its skin back.
+    restoreCurrentCostumes(targets);
     // Reset the pending bookkeeping so the shim's counters do not drift. The
     // editor never registers a source release, so this only affects reporting.
     var lazyState = targets.__lazyAssetsState;

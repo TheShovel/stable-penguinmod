@@ -154,10 +154,22 @@ the editor keeps its eager loading.
 The editor loads everything up front, so a project that stutters or drops a
 sound while assets arrive when packaged looks fine here. To reproduce it, click
 the clock button in the stage header (next to the small/large/fullscreen
-controls), tick **Simulate load delay**, and press the green flag. Every costume
-and sound then behaves as if it had only just started loading: the first play or
-costume switch waits for the configured time. The button is ringed in blue while
-the simulation is active.
+controls), tick **Simulate load delay**, and press the green flag. The button is
+ringed in blue while the simulation is active.
+
+The two asset kinds then behave the way a packaged build makes them behave:
+
+- **Costumes** switch immediately, but the image is withheld. The sprite
+  disappears for the configured time and then pops back in wearing the new
+  costume. This is the visible pop-in that packaged projects have and the editor
+  normally hides.
+- **Sounds** hold their play block until the asset is ready, then start.
+
+Waiting on the costume *block* instead would be wrong: the sprite would keep its
+old image during the delay and then change in one step, so there would be no
+pop-in at all, and the script would stall in a way packaged builds never do.
+That is why the costume primitives are unwrapped again after the shim installs
+them and the renderer suppresses the skin instead.
 
 It is remembered across reloads, and `window.PenguinLoadDelay.setDelayMs(1500)`
 works from the console for a quick change.

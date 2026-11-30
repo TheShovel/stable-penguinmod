@@ -166,19 +166,62 @@ function loadEditor(options) {
   const plays = [];
   const sprite = { name: "S", sounds: [{ name: "boom", md5: "b.wav", soundId: "sid" }], soundBank: {} };
   const costume = { name: "c1", md5: "c.png", skinId: 1 };
-  const target = {
-    isOriginal: true,
-    sprite,
-    getSounds: () => sprite.sounds,
-    getCostumes: () => [costume],
+  const costume2 = { name: "c2", md5: "c2.png", skinId: 2 };
+  const costumes = [costume, costume2];
+
+  // A renderer stub that records what the drawable ends up with, so tests can
+  // assert the skin is withheld (sprite hidden) and then restored (pop-in).
+  const drawables = [{ skin: { id: 1 }, setTransformDirty() {} }];
+  const renderer = {
+    dirty: false,
+    _allDrawables: drawables,
+    _allSkins: { 1: { id: 1 }, 2: { id: 2 } },
+    updateDrawableSkinId(drawableID, skinId) {
+      const drawable = this._allDrawables[drawableID];
+      if (drawable) drawable.skin = this._allSkins[skinId];
+    },
   };
+
+  // Mimics RenderedTarget#setCostume: select now, then tell the renderer.
+  class FakeTarget {
+    constructor() {
+      this.sprite = sprite;
+      this.isOriginal = true;
+      this.currentCostume = 0;
+      this.drawableID = 0;
+      this.renderer = renderer;
+      this.visible = true;
+      this.runtime = null;
+    }
+    getCostumes() {
+      return costumes;
+    }
+    getSounds() {
+      return sprite.sounds;
+    }
+    setCostume(index) {
+      index = Math.round(index);
+      if (index === Infinity || index === -Infinity || !index) index = 0;
+      const len = costumes.length;
+      this.currentCostume = ((index % len) + len) % len;
+      this.renderer.updateDrawableSkinId(this.drawableID, costumes[this.currentCostume].skinId);
+      return this.currentCostume;
+    }
+  }
+
+  const target = new FakeTarget();
+
   const runtime = {
     targets: [target],
     isPackaged: false,
-    renderer: {},
+    renderer,
+    drawables,
     _primitives: {
       sound_play: (args, util) => {
         plays.push(util.target.sprite.sounds[0].soundId || "NULL");
+      },
+      looks_switchcostumeto: (args, util) => {
+        util.target.setCostume(0);
       },
     },
     _listeners: {},
@@ -188,6 +231,7 @@ function loadEditor(options) {
     emit(event) {
       (this._listeners[event] || []).forEach((fn) => fn());
     },
+    requestRedraw() {},
   };
   window.vm = { runtime };
 
@@ -202,7 +246,7 @@ function loadEditor(options) {
     fs.readFileSync(togglePath, "utf8")
   )(window, document, Promise, Set, Map, console, setTimeout);
 
-  return { window, runtime, target, plays, sprite, costume, store };
+  return { window, runtime, target, plays, sprite, costume, costumes, drawables, renderer, store };
 }
 
 test("the simulator loads and exposes its API", () => {
@@ -387,4 +431,72 @@ test("the control is a native stage-header button", () => {
     "the button should use the editor's own stage-button class"
   );
   assert.match(source, /stage-header_stage-size-row_14N65/, "it mounts into the stage header row");
+});
+
+// The point of the simulation is to reproduce packaged *visual* latency: the
+// costume switches at once and the image arrives late, so the sprite pops in.
+// Waiting on the block instead would hide the sprite's old costume and then jump
+// with no pop-in, and would stall the script - neither happens in a package.
+test("a costume switch does not stall its block", async () => {
+  const { window, runtime, target } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(120);
+  runtime.emit("PROJECT_START");
+
+  const started = Date.now();
+  await runtime._primitives.looks_switchcostumeto({ COSTUME: "c2" }, { target });
+  const waited = Date.now() - started;
+  assert.ok(waited < 40, `switch costume must not wait, waited ${waited}ms`);
+  assert.equal(target.currentCostume, 0, "the primitive picked the costume synchronously");
+});
+
+test("the costume image is withheld, then pops back in", async () => {
+  const { window, runtime, target, drawables } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(80);
+  runtime.emit("PROJECT_START");
+  target.setCostume(0);
+
+  // The costume is pending, so the drawable must have lost its skin: this is
+  // what makes the renderer skip it (`if (!drawable.skin) continue`).
+  assert.equal(drawables[0].skin, null, "the sprite should be hidden while loading");
+
+  await new Promise((r) => setTimeout(r, 130));
+
+  assert.ok(drawables[0].skin, "the skin should be restored after the delay");
+  assert.equal(drawables[0].skin.id, 1, "and it should be the selected costume's skin");
+});
+
+test("with the simulation off the sprite keeps its skin", async () => {
+  const { window, runtime, target, drawables } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(false);
+  runtime.emit("PROJECT_START");
+  target.setCostume(0);
+  assert.ok(drawables[0].skin, "nothing should be withheld");
+  assert.equal(drawables[0].skin.id, 1);
+});
+
+test("turning the simulation off restores a withheld skin", async () => {
+  const { window, runtime, target, drawables } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(5000);
+  runtime.emit("PROJECT_START");
+  target.setCostume(0);
+  assert.equal(drawables[0].skin, null, "hidden while the long delay runs");
+
+  window.PenguinLoadDelay.setEnabled(false);
+  window.PenguinLoadDelay.clear();
+
+  assert.ok(drawables[0].skin, "the sprite must not stay invisible after turning it off");
+});
+
+test("sounds still wait for the asset like a packaged build", async () => {
+  const { window, runtime, target, plays } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(60);
+  runtime.emit("PROJECT_START");
+  const started = Date.now();
+  await runtime._primitives.sound_play({}, { target });
+  assert.ok(Date.now() - started >= 55, "the play block waits for the sound");
+  assert.deepEqual(plays, ["sid"]);
 });

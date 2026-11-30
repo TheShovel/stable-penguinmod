@@ -131,10 +131,103 @@ test("the monitor component is memoised in the GUI bundle", () => {
     source.includes("shouldComponentUpdate(nextProps)"),
     "the wrapper should compare props"
   );
-  assert.ok(
-    source.includes("MonitorComponent.defaultProps = MonitorComponentImpl.defaultProps;"),
-    "the wrapper should forward defaultProps for prop resolution"
+});
+
+// This is the regression test for the crash that shipped:
+//   ReferenceError: Cannot access 'MonitorComponent' before initialization
+// The wrapper has to be declared *before* the eager module-level
+// `MonitorComponent.categories` / `.propTypes` assignments, otherwise those
+// reads land in the temporal dead zone. A source-text assertion is not enough
+// (the broken version passed one), so this evaluates the module body exactly as
+// webpack would and requires it to load.
+function loadMonitorModule(source) {
+  const start = source.indexOf('"./src/components/monitor/monitor.jsx"');
+  assert.notEqual(start, -1, "monitor module should exist");
+  const end = source.indexOf("\n/***/ }),", start);
+  const moduleText = source.slice(start, end);
+  const signature = "function(module, __webpack_exports__, __webpack_require__) {";
+  const bodyStart = moduleText.indexOf(signature);
+  assert.notEqual(bodyStart, -1, "monitor module should be a webpack module");
+  const body = moduleText.slice(bodyStart + signature.length);
+
+  const React = {
+    Component: class {
+      constructor(props) {
+        this.props = props;
+      }
+    },
+    createElement: () => null,
+  };
+
+  const stubs = {};
+  const genericStub = () =>
+    new Proxy(function () {}, {
+      get: (target, key) =>
+        key === "__esModule" ? true : key === "default" || key === "a" ? genericStub() : genericStub(),
+      apply: () => genericStub(),
+      construct: () => genericStub(),
+    });
+
+  const requireFn = (request) =>
+    request === "./node_modules/react/index.js"
+      ? { __esModule: true, default: React }
+      : (stubs[request] = stubs[request] || genericStub());
+  requireFn.d = (exports, name, getter) => {
+    if (!Object.prototype.hasOwnProperty.call(exports, name)) {
+      Object.defineProperty(exports, name, { enumerable: true, configurable: true, get: getter });
+    }
+  };
+  requireFn.r = () => {};
+  requireFn.o = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  requireFn.n = (mod) =>
+    Object.assign(function () {}, { a: mod && mod.__esModule ? mod.default : mod });
+
+  const exportsObject = {};
+  // eslint-disable-next-line no-new-func
+  const moduleFn = new Function("module", "__webpack_exports__", "__webpack_require__", body);
+  moduleFn({ exports: {} }, exportsObject, requireFn);
+  return exportsObject;
+}
+
+test("the monitor module loads without a temporal dead zone error", () => {
+  const exportsObject = loadMonitorModule(read(guiBundle));
+  const exported = exportsObject.default;
+
+  assert.equal(typeof exported, "function", "the default export should be a component");
+  assert.equal(
+    typeof exported.prototype.shouldComponentUpdate,
+    "function",
+    "the exported component should be the memoising wrapper"
   );
+  assert.equal(typeof exported.prototype.render, "function");
+
+  // The eager assignments must still have landed, on the wrapper.
+  assert.ok(exported.categories, "categories should be attached");
+  assert.ok(exported.propTypes, "propTypes should be attached");
+  assert.deepEqual(exported.defaultProps, { category: "extension", mode: "default" });
+});
+
+test("every reference to the exported name is declared before it is read eagerly", () => {
+  const source = read(guiBundle);
+  const start = source.indexOf('"./src/components/monitor/monitor.jsx"');
+  const end = source.indexOf("\n/***/ }),", start);
+  const moduleText = source.slice(start, end);
+  const declaration = moduleText.indexOf("const MonitorComponent = class");
+  assert.notEqual(declaration, -1, "the wrapper should be declared");
+
+  // Everything before the declaration that touches the bare name must be lazy,
+  // i.e. inside a function body (the export getter). Anything else is a TDZ hit.
+  const before = moduleText.slice(0, declaration);
+  const references = [...before.matchAll(/\bMonitorComponent\b(?!Impl)/g)];
+  for (const match of references) {
+    const context = before.slice(Math.max(0, match.index - 80), match.index);
+    assert.ok(
+      /function\s*\(\s*\)\s*\{\s*return\s*$/.test(context) || /=>\s*\{?\s*return\s*$/.test(context),
+      `eager read of MonitorComponent before its declaration near: ${JSON.stringify(
+        before.slice(match.index - 60, match.index + 40)
+      )}`
+    );
+  }
 });
 
 test("the UI patch is idempotent across every target", () => {
@@ -208,34 +301,7 @@ test("an unknown monitor id is reported without touching state", () => {
 });
 
 test("an unchanged Monitor does not re-render, a changed one does", () => {
-  const source = read(guiBundle);
-  const start = source.indexOf("const MonitorComponent = class extends");
-  assert.notEqual(start, -1);
-  const endMarker = "MonitorComponent.defaultProps = MonitorComponentImpl.defaultProps;";
-  const end = source.indexOf(endMarker, start) + endMarker.length;
-  const wrapper = source.slice(start, end);
-
-  // eslint-disable-next-line no-new-func
-  const MonitorComponent = new Function(
-    "react__WEBPACK_IMPORTED_MODULE_0___default",
-    "MonitorComponentImpl",
-    `${wrapper}\nreturn MonitorComponent;`
-  )(
-    {
-      a: {
-        Component: class {
-          constructor(props) {
-            this.props = props;
-          }
-        },
-        createElement: (Ctor, props) => ({ Ctor, props }),
-      },
-    },
-    function MonitorComponentImpl(props) {
-      return props.value;
-    }
-  );
-
+  const MonitorComponent = loadMonitorModule(read(guiBundle)).default;
   const instance = new MonitorComponent({ id: "m1", value: 1, x: 10, y: 20 });
 
   // 60 ticks with identical primitive props: no update.

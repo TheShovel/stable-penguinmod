@@ -199,9 +199,17 @@ whether or not anything changed. Two changes break the chain:
   the existing one and only assigns when they differ, so an unchanged value
   emits nothing, dispatches nothing and renders nothing.
 - **`<Monitor>` is memoised.** React 16.4 has no `React.memo` (that landed in
-  16.6), so the exported component is wrapped in one that shallow-compares
-  props. Every monitor prop is a flat primitive, and `params` comes from an
-  immutable record, so the comparison is exact.
+  16.6), so the original component is renamed and the exported name becomes a
+  wrapper that shallow-compares props. Every monitor prop is a flat primitive,
+  and `params` comes from an immutable record, so the comparison is exact.
+
+  The wrapper is declared immediately after the original function body, because
+  `MonitorComponent.categories` and `.propTypes` are assigned eagerly at module
+  top level. Declaring the wrapper after those assignments puts them in the
+  temporal dead zone and the bundle throws
+  `Cannot access 'MonitorComponent' before initialization` on load. The test
+  suite now evaluates the module the way webpack does, so that failure cannot
+  ship again.
 
 The VM half is applied to the editor's vendor chunk and both packaged runtime
 bundles, since the packaged player shows monitors too.

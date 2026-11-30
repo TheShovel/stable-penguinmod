@@ -13586,6 +13586,22 @@ react__WEBPACK_IMPORTED_MODULE_0___default.a.createElement(_context_menu_context
   defaultMessage: "hide",
   id: "gui.monitor.contextMenu.hide"
 }))), document.body));
+const MonitorComponent = class extends react__WEBPACK_IMPORTED_MODULE_0___default.a.Component {
+  shouldComponentUpdate(nextProps) {
+    const prev = this.props;
+    if (prev === nextProps) return false;
+    const prevKeys = Object.keys(prev);
+    if (prevKeys.length !== Object.keys(nextProps).length) return true;
+    for (let i = 0; i < prevKeys.length; i++) {
+      const key = prevKeys[i];
+      if (prev[key] !== nextProps[key]) return true;
+    }
+    return false;
+  }
+  render() {
+    return react__WEBPACK_IMPORTED_MODULE_0___default.a.createElement(MonitorComponentImpl, this.props);
+  }
+};
 MonitorComponent.categories = categories;
 const monitorModes = Object.keys(modes);
 MonitorComponent.propTypes = {
@@ -13606,34 +13622,10 @@ MonitorComponent.propTypes = {
   onSetModeToSlider: prop_types__WEBPACK_IMPORTED_MODULE_2___default.a.func,
   onSliderPromptOpen: prop_types__WEBPACK_IMPORTED_MODULE_2___default.a.func
 };
-MonitorComponentImpl.defaultProps = {
+MonitorComponent.defaultProps = {
   category: 'extension',
   mode: 'default'
 };
-// Keep the exported name pointing at a memoised wrapper. React.memo does not
-// exist in 16.4, so this is the equivalent: shallow-compare props and skip the
-// render when nothing changed. <MonitorList> re-creates every <Monitor> element
-// on each parent render, and the monitors map changes on every VM tick, so
-// without this the overlay re-renders at the frame rate.
-const MonitorComponent = class extends react__WEBPACK_IMPORTED_MODULE_0___default.a.Component {
-  shouldComponentUpdate(nextProps) {
-    const prev = this.props;
-    if (prev === nextProps) return false;
-    const prevKeys = Object.keys(prev);
-    if (prevKeys.length !== Object.keys(nextProps).length) return true;
-    for (let i = 0; i < prevKeys.length; i++) {
-      const key = prevKeys[i];
-      if (prev[key] !== nextProps[key]) return true;
-    }
-    return false;
-  }
-  render() {
-    return react__WEBPACK_IMPORTED_MODULE_0___default.a.createElement(MonitorComponentImpl, this.props);
-  }
-};
-MonitorComponent.categories = MonitorComponentImpl.categories;
-MonitorComponent.propTypes = MonitorComponentImpl.propTypes;
-MonitorComponent.defaultProps = MonitorComponentImpl.defaultProps;
 
 
 /***/ }),

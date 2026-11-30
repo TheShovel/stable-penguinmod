@@ -92,6 +92,16 @@ behave identically in both places.
   registers it as a builtin extension; packaged projects get the same file
   inlined into their bundle.
 
+Registration has to happen **before the project is deserialized**. A project
+using these blocks lists `penguinAssetLoading` among its extension ids, and
+`Runtime#installTargets` resolves those ids through
+`ExtensionManager#isBuiltinExtension` while loading. Registering afterwards is
+too late and the load fails with `Unknown extension: penguinAssetLoading`. The
+extension also cannot self-register in a packaged runtime, because its
+`Scratch.extensions` global only exists while an unsandboxed extension is being
+loaded. `enable()` therefore calls `addBuiltinExtension` up front, and
+`loadProject` re-asserts it before deserializing.
+
 Regenerate the packaged runtime after changing either file:
 
 ```bash

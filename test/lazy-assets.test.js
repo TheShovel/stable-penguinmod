@@ -484,3 +484,118 @@ test("placeholder extension warnings are filtered, real warnings survive", () =>
   assert.equal(seen.length, 1, "only the unrelated warning should remain");
   assert.match(seen[0], /Something else broke/);
 });
+
+// Regression: packaged projects that use the Asset Loading blocks failed to
+// load with "Unknown extension: penguinAssetLoading".
+//
+// Runtime#installTargets resolves a project's extension ids through
+// ExtensionManager#isBuiltinExtension during deserialization. The shim used to
+// register the builtin in the loadProject continuation, which runs after
+// deserialization -- too late, so the lookup threw. The extension cannot
+// self-register in a packaged runtime either, because its `Scratch.extensions`
+// global only exists while an unsandboxed extension is being loaded.
+test("the builtin extension is registered before the project is deserialized", () => {
+  const win = loadShim();
+  win.PenguinAssetLoading = { id: "penguinAssetLoading", create: () => ({}) };
+
+  const registered = new Set();
+  const loaded = new Set();
+  let registeredBeforeLoad = false;
+
+  const runtime = {
+    isPackaged: true,
+    targets: [],
+    renderer: {},
+    _primitives: {},
+    vm: {
+      extensionManager: {
+        isExtensionLoaded: (id) => loaded.has(id),
+        addBuiltinExtension: (id) => registered.add(id),
+        loadExtensionIdSync: (id) => loaded.add(id),
+        loadExtensionURL: () => Promise.resolve([]),
+      },
+    },
+  };
+
+  class FakeScaffolding {}
+  FakeScaffolding.prototype.loadProject = function () {
+    // This is the moment the real VM resolves the project's extension ids.
+    registeredBeforeLoad = registered.has("penguinAssetLoading");
+    return Promise.resolve("loaded");
+  };
+
+  win.Scaffolding = { Scaffolding: FakeScaffolding };
+  win.ScaffoldingLazyAssets.install();
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  return new FakeScaffolding().loadProject("project").then(() => {
+    assert.equal(
+      registeredBeforeLoad,
+      true,
+      "the extension must be a known builtin before deserialization begins"
+    );
+  });
+});
+
+test("a project using the Asset Loading blocks does not throw Unknown extension", () => {
+  const win = loadShim();
+  win.PenguinAssetLoading = { id: "penguinAssetLoading", create: () => ({}) };
+
+  const builtins = new Set();
+  const loaded = new Set();
+  const runtime = {
+    isPackaged: true,
+    targets: [],
+    renderer: {},
+    _primitives: {},
+    vm: {
+      extensionManager: {
+        isExtensionLoaded: (id) => loaded.has(id),
+        isBuiltinExtension: (id) => builtins.has(id),
+        addBuiltinExtension: (id) => builtins.add(id),
+        loadExtensionIdSync: (id) => {
+          if (!builtins.has(id)) {
+            throw new Error("Could not find extension " + id + " in the built in extensions.");
+          }
+          loaded.add(id);
+        },
+        loadExtensionURL: (id) => {
+          if (builtins.has(id)) {
+            loaded.add(id);
+            return Promise.resolve([id]);
+          }
+          return Promise.reject(new Error("Unknown extension: " + id));
+        },
+      },
+    },
+  };
+
+  // Mirrors Runtime#_loadExtensions, which is what threw in the bug report.
+  const loadExtensions = (ids) => {
+    for (const id of ids) {
+      if (vm.extensionManager.isExtensionLoaded(id)) continue;
+      if (vm.extensionManager.isBuiltinExtension(id)) {
+        vm.extensionManager.loadExtensionIdSync(id);
+        continue;
+      }
+      throw new Error("Unknown extension: " + id);
+    }
+  };
+  const vm = runtime.vm;
+
+  class FakeScaffolding {}
+  FakeScaffolding.prototype.loadProject = function () {
+    // Must not throw: the builtin is registered by enable() beforehand.
+    loadExtensions(["penguinAssetLoading"]);
+    return Promise.resolve("loaded");
+  };
+
+  win.Scaffolding = { Scaffolding: FakeScaffolding };
+  win.ScaffoldingLazyAssets.install();
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  assert.doesNotThrow(() => {
+    new FakeScaffolding().loadProject("project");
+  }, "a project using the Asset Loading blocks should load");
+  assert.ok(loaded.has("penguinAssetLoading"));
+});

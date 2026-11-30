@@ -235519,11 +235519,49 @@ class VideoProvider {
   // The extension implementation lives in build/ai/extensions/asset-loading.js
   // and is inlined into this bundle by tools/patch-lazy-assets.js, so both the
   // editor and packaged projects run exactly the same blocks.
-
-  function registerExtension(state) {
+  //
+  // Registration must happen *before* deserialization, not after it. A project
+  // that uses these blocks lists `penguinAssetLoading` in its extension ids, and
+  // Runtime#installTargets resolves those ids through
+  // ExtensionManager#isBuiltinExtension while loading. Registering in the
+  // loadProject continuation is too late: the lookup fails first and the load
+  // throws "Unknown extension: penguinAssetLoading".
+  //
+  // The extension cannot self-register either: its `Scratch.extensions` global is
+  // only created while an unsandboxed extension is being loaded, so in a packaged
+  // runtime the check at the bottom of asset-loading.js returns early.
+  function registerBuiltinExtension(state) {
     var runtime = state.runtime;
-    var vm = (runtime && runtime.vm) || window.vm;
-    var factory = window.PenguinAssetLoading;
+    var vm = (runtime && runtime.vm) || (typeof window !== "undefined" ? window.vm : null);
+    var factory = typeof window !== "undefined" ? window.PenguinAssetLoading : null;
+    if (!vm || !vm.extensionManager || !factory) return false;
+    var manager = vm.extensionManager;
+    try {
+      if (
+        typeof manager.isExtensionLoaded === "function" &&
+        manager.isExtensionLoaded(factory.id)
+      ) {
+        state.extensionRegistered = true;
+        return true;
+      }
+      // addBuiltinExtension only records the constructor; it does not load the
+      // extension or touch the running project. That makes it safe to call
+      // before deserialization, and it is what lets installTargets recognise
+      // the id.
+      manager.addBuiltinExtension(factory.id, function () {
+        return factory.create(runtime);
+      });
+      state.extensionRegistered = true;
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function loadRegisteredExtension(state) {
+    var runtime = state.runtime;
+    var vm = (runtime && runtime.vm) || (typeof window !== "undefined" ? window.vm : null);
+    var factory = typeof window !== "undefined" ? window.PenguinAssetLoading : null;
     if (!vm || !vm.extensionManager || !factory) return Promise.resolve(false);
     var manager = vm.extensionManager;
     try {
@@ -235533,9 +235571,12 @@ class VideoProvider {
       ) {
         return Promise.resolve(true);
       }
-      manager.addBuiltinExtension(factory.id, function () {
-        return factory.create(runtime);
-      });
+      // Loading the id synchronously cannot fail now that it is registered as a
+      // builtin, and it makes the blocks available to the project immediately.
+      if (typeof manager.loadExtensionIdSync === "function") {
+        manager.loadExtensionIdSync(factory.id);
+        return Promise.resolve(true);
+      }
       return Promise.resolve(manager.loadExtensionURL(factory.id))
         .then(function () {
           return true;
@@ -235600,6 +235641,9 @@ class VideoProvider {
     // project is deserialized, so guard it immediately.
     hookRenderer(state);
     silencePlaceholderWarnings();
+    // Register the builtin here, not after loadProject resolves: the project's
+    // extension ids are resolved during deserialization.
+    registerBuiltinExtension(state);
     state.hooksRetry();
     return state;
   }
@@ -235636,7 +235680,12 @@ class VideoProvider {
       }
       if (!state) return originalLoad.apply(this, arguments);
 
-      var self = this;
+      // Assert registration once more immediately before deserializing. enable()
+      // already did this, but this wrapper is the last code to run before the
+      // project's extension ids are resolved, so it covers the case where the
+      // runtime was created before this shim installed.
+      registerBuiltinExtension(state);
+
       var finish = function (value) {
         try {
           if (state.hooksRetry) state.hooksRetry();
@@ -235644,14 +235693,17 @@ class VideoProvider {
           noop();
         }
         try {
-          registerExtension(state);
+          loadRegisteredExtension(state);
         } catch (error) {
           noop();
         }
         return value;
       };
       var result = originalLoad.call(this, data);
-      return isThenable(result) ? result.then(finish) : finish(result);
+      // The rejection path matters: a project that uses these blocks used to
+      // fail during deserialization, and without this handler the extension was
+      // never registered at all.
+      return isThenable(result) ? result.then(finish, finish) : finish(result);
     };
 
     return true;

@@ -102,6 +102,24 @@ Checking only for the pending loader was wrong: a second access during a load
 saw no loader and treated the asset as ready, which made a sound started during
 its own load play silently.
 
+### The shared `util`
+
+When a wrapper defers a primitive, it must not hand the original `util` back to
+it later. `util.target` is a getter returning `this.thread.target`, and in
+compiled scripts `util` is the single `CompatibilityLayerBlockUtility` shared by
+every script -- its `thread` is reassigned for each block that runs. Resuming
+after an await therefore ran the primitive against whichever block ran most
+recently:
+
+- the sound played with another sprite's volume and effects, which sounds like
+  stale or "old" properties;
+- if that sprite had no sound of the same name, `_getSoundIndex` returned `-1`
+  and the play was dropped entirely, so the game went quiet.
+
+`pinTarget` copies `util` and redefines only `target` to the target captured
+when the block ran. Everything else (`sequencer`, branch state) stays live
+through the prototype chain.
+
 ### How it works
 
 - `build/packager-app/scaffolding/lazy-assets.js` is the runtime shim. It is
@@ -130,6 +148,38 @@ npm run patch:lazy-assets
 
 The patch is idempotent and only touches `build/packager-app/scaffolding/*`, so
 the editor keeps its eager loading.
+
+### Testing load latency in the editor
+
+The editor loads everything up front, so a project that stutters or drops a
+sound while assets arrive when packaged looks fine here. To reproduce it, click
+the clock button in the stage header (next to the small/large/fullscreen
+controls), tick **Simulate load delay**, and press the green flag. Every costume
+and sound then behaves as if it had only just started loading: the first play or
+costume switch waits for the configured time. The button is ringed in blue while
+the simulation is active.
+
+It is remembered across reloads, and `window.PenguinLoadDelay.setDelayMs(1500)`
+works from the console for a quick change.
+
+The button is a real stage-header button using the editor's own classes, and the
+popover uses the theme's `--text-primary` and surface tokens, so it follows the
+light and dark themes like the rest of the UI. The popover is fixed-positioned
+because the GUI's flex wrapper sets `overflow: hidden`, which clipped it when it
+was absolutely positioned inside the header.
+
+The checkbox drives the real shim rather than a copy of the behaviour, so what
+you see is the same code path packaged projects run:
+
+- `build/packager-app/scaffolding/lazy-assets.js` is also loaded by
+  `build/editor.html`, so `ScaffoldingLazyAssets.enable(runtime)` is available.
+- `build/ai/penguin-load-delay.js` listens for `PROJECT_START`, and on each flag
+  marks every costume and sound deferred with a loader that only waits. Nothing
+  is unloaded, so the editor itself is unaffected and clearing the deferrals
+  restores instant access.
+
+The simulator is editor-only and is never included in the packaged bundles; a
+test asserts that.
 
 ## Runtime performance
 
@@ -249,6 +299,36 @@ npm run patch:editor-ui
 ```
 
 Idempotent, like the other patchers.
+
+### Coloured context menus
+
+The `editor-colored-context-menus` addon tints Blockly's right-click menu with
+the block's colour. It reads the block's SVG `fill` and does
+`removeAlpha(fill)`, which is just `substring(0, 7)` - fine for a six-digit hex,
+wrong for anything else:
+
+```js
+const fill = removeAlpha(background.getAttribute("fill"));
+widgetDiv.style.setProperty("--sa-contextmenu-bg", fill);
+// stylesheet: background-color: var(--sa-contextmenu-bg) !important;
+```
+
+The code-syntax theme draws blocks as **outlines**: every block path has
+`fill="none"` and the real colour is in `stroke`. So the variable became the
+literal string `none`, `background-color: none` is invalid CSS, the declaration
+was dropped, and the menu rendered fully transparent.
+
+`tools/patch-context-menu.js` makes the addon resolve the colour defensively:
+the fill when it is a real colour, otherwise the stroke, otherwise the computed
+stroke. If nothing usable is found the variable is left unset, so the stylesheet
+has no effect and the menu keeps its normal background instead of going
+transparent.
+
+```bash
+npm run patch:context-menu
+```
+
+Idempotent.
 
 ## Tests
 

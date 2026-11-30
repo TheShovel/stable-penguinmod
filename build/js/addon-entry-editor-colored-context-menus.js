@@ -68,10 +68,34 @@ __webpack_require__.r(__webpack_exports__);
     if (!background) {
       return;
     }
-    const fill = Object(_libraries_common_cs_text_color_esm_js__WEBPACK_IMPORTED_MODULE_0__["removeAlpha"])(background.getAttribute("fill"));
-    const border = background.getAttribute("stroke") || "#0003";
+    // Themes that outline blocks set fill="none" and put the colour in stroke,
+    // so read whichever attribute actually holds a colour. Falling through to
+    // the computed stroke covers themes that colour blocks purely in CSS.
+    const asColor = value => {
+      const text = String(value == null ? "" : value).trim();
+      if (/^#[0-9a-fA-F]{3,8}$/.test(text)) {
+        return text.substring(0, 7);
+      }
+      if (/^(rgb|rgba|hsl|hsla)\(/i.test(text)) {
+        return text;
+      }
+      if (/^[a-zA-Z]+$/.test(text) && text.toLowerCase() !== "none") {
+        return text;
+      }
+      return null;
+    };
+    const fill =
+      asColor(background.getAttribute("fill")) ||
+      asColor(background.getAttribute("stroke")) ||
+      asColor(window.getComputedStyle(background).stroke);
+    const border =
+      asColor(background.getAttribute("stroke")) || "#0003";
     widgetDiv.classList.add("sa-contextmenu-colored");
-    widgetDiv.style.setProperty("--sa-contextmenu-bg", fill);
+    // Only override when a real colour was found; an invalid value would drop
+    // the declaration and leave the menu transparent.
+    if (fill) {
+      widgetDiv.style.setProperty("--sa-contextmenu-bg", fill);
+    }
     widgetDiv.style.setProperty("--sa-contextmenu-border", border);
   };
   const originalHandleRightClick = ScratchBlocks.Gesture.prototype.handleRightClick;

@@ -771,3 +771,138 @@ test("a failed load does not run the primitive with an unset asset id", () => {
     assert.deepEqual(played, [], "a failed load must not play with a null id");
   });
 });
+
+// Regression: a deferred play resumed with another script's target.
+//
+// `util.target` is a getter (`this.thread.target`), and in compiled scripts
+// `util` is the single shared CompatibilityLayerBlockUtility whose `.thread` is
+// reassigned for every block. The wrapper captured `util` by reference and
+// called the primitive after awaiting the load, so it resumed against whatever
+// block ran most recently. The sound then used another sprite's volume and
+// effects ("stale properties"), and if that sprite had no sound with the same
+// name `_getSoundIndex` returned -1 and nothing played at all.
+function sharedUtil(initialTarget) {
+  const util = { _thread: { target: initialTarget } };
+  Object.defineProperty(util, "target", {
+    get() {
+      return this._thread.target;
+    },
+    configurable: true,
+  });
+  return util;
+}
+
+test("a deferred play resumes on the target that requested it", () => {
+  const win = loadShim();
+  const played = [];
+  const spriteA = { name: "A", sounds: [{ name: "jump", md5: "j.wav" }], soundBank: {} };
+  const spriteB = { name: "B", sounds: [{ name: "other", md5: "o.wav" }], soundBank: {} };
+  const targetA = { isOriginal: true, sprite: spriteA, getSounds: () => spriteA.sounds, getCostumes: () => [] };
+  const targetB = { isOriginal: true, sprite: spriteB, getSounds: () => spriteB.sounds, getCostumes: () => [] };
+  const runtime = {
+    targets: [targetA, targetB],
+    isPackaged: true,
+    renderer: {},
+    _primitives: {
+      sound_play: (args, util) => {
+        played.push(util.target.sprite.name);
+      },
+    },
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  runtime.lazyAssets.defer(
+    spriteA.sounds[0],
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          spriteA.sounds[0].soundId = "j";
+          resolve();
+        }, 5);
+      })
+  );
+
+  const util = sharedUtil(targetA);
+  const pending = runtime._primitives.sound_play({ SOUND_MENU: "jump" }, util);
+  // Another script's block runs while the load is in flight.
+  util._thread = { target: targetB };
+
+  return pending.then(() => {
+    assert.deepEqual(played, ["A"], "the play must stay on the requesting sprite");
+  });
+});
+
+test("a deferred play is not silenced by another target lacking the sound", () => {
+  const win = loadShim();
+  const log = [];
+  const spriteA = { name: "A", sounds: [{ name: "jump", md5: "j.wav" }], soundBank: {} };
+  const spriteB = { name: "B", sounds: [{ name: "other", md5: "o.wav" }], soundBank: {} };
+  const targetA = { isOriginal: true, sprite: spriteA, getSounds: () => spriteA.sounds, getCostumes: () => [] };
+  const targetB = { isOriginal: true, sprite: spriteB, getSounds: () => spriteB.sounds, getCostumes: () => [] };
+  const runtime = {
+    targets: [targetA, targetB],
+    isPackaged: true,
+    renderer: {},
+    _primitives: {
+      // Mirrors _playSound: resolve by name on the target.
+      sound_play: (args, util) => {
+        const index = util.target.sprite.sounds.findIndex((s) => s.name === args.SOUND_MENU);
+        log.push(index < 0 ? "SILENT" : "play:" + util.target.sprite.name);
+      },
+    },
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+
+  runtime.lazyAssets.defer(
+    spriteA.sounds[0],
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          spriteA.sounds[0].soundId = "j";
+          resolve();
+        }, 5);
+      })
+  );
+
+  const util = sharedUtil(targetA);
+  const pending = runtime._primitives.sound_play({ SOUND_MENU: "jump" }, util);
+  util._thread = { target: targetB };
+
+  return pending.then(() => {
+    assert.deepEqual(log, ["play:A"], "the sound must not be dropped because of a target swap");
+  });
+});
+
+test("pinning keeps the rest of util live", () => {
+  const win = loadShim();
+  const sprite = { name: "A", sounds: [{ name: "jump", md5: "j.wav" }], soundBank: {} };
+  const target = { isOriginal: true, sprite, getSounds: () => sprite.sounds, getCostumes: () => [] };
+  const runtime = {
+    targets: [target],
+    isPackaged: true,
+    renderer: {},
+    _primitives: {
+      sound_play: (args, util) => {
+        assert.equal(util.target, target, "target should be pinned");
+        assert.equal(util.live, "updated", "other properties should stay live");
+      },
+    },
+  };
+  win.ScaffoldingLazyAssets.enable(runtime);
+  runtime.lazyAssets.defer(
+    sprite.sounds[0],
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => {
+          sprite.sounds[0].soundId = "j";
+          resolve();
+        }, 5);
+      })
+  );
+
+  const util = sharedUtil(target);
+  const pending = runtime._primitives.sound_play({}, util);
+  // A mutable property the primitive reads after the await.
+  util.live = "updated";
+  return pending;
+});

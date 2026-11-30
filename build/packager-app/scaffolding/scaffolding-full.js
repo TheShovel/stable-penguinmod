@@ -235368,10 +235368,31 @@ class VideoProvider {
   // ── Primitive wrappers ────────────────────────────────────────────────────
 
   /**
-   * Primitives are bound at runtime construction, so patching the block class
-   * prototypes has no effect. Wrapping the stored bound functions is the only
-   * hook that covers both the interpreter and compiled scripts.
+   * Swap `util` for a copy that pins the target captured at call time.
+   *
+   * `util.target` is a getter (`this.thread.target`), and in compiled scripts
+   * `util` is the single shared CompatibilityLayerBlockUtility whose `.thread`
+   * is reassigned for every block that runs. Deferring the primitive and then
+   * calling it with the original `util` therefore resumes against whatever
+   * block ran most recently: the sound plays with another target's effects and
+   * volume, which is what made audio sound like it had stale properties, or
+   * like several sounds were fighting.
+   *
+   * Everything else on `util` must stay live (the sequencer, branch state), so
+   * this copies the object and redefines only `target`.
    */
+  function pinTarget(util, target) {
+    if (!util || !target) return util;
+    var pinned = Object.create(util);
+    Object.defineProperty(pinned, "target", {
+      value: target,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+    return pinned;
+  }
+
   function wrapPrimitive(runtime, state, opcode, resolveAsset) {
     var primitives = runtime && runtime._primitives;
     if (!primitives || typeof primitives[opcode] !== "function") return;
@@ -235388,12 +235409,15 @@ class VideoProvider {
       var pending = entry && (hasLoader(entry) || entry.__lazyInFlight);
       if (!pending) return original.apply(this, arguments);
       var self = this;
-      var all = arguments;
+      // Pin the target now: after the await, the shared util belongs to some
+      // other thread and util.target would resolve to the wrong sprite.
+      var args0 = args;
+      var pinnedUtil = pinTarget(util, target);
       // Start loading, then run the primitive once the asset is ready so the
       // first play or switch is not silently dropped.
       return ensure(state, entry).then(
         function () {
-          return original.apply(self, all);
+          return original.call(self, args0, pinnedUtil);
         },
         function () {
           // Loading failed. Running the primitive now would use an unset

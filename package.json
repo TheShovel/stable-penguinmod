@@ -15,7 +15,8 @@
     "patch:runtime-perf": "node tools/patch-runtime-perf.js",
     "patch:editor-ui": "node tools/patch-editor-ui.js",
     "patch:context-menu": "node tools/patch-context-menu.js",
-    "bench:runtime-perf": "node tools/bench-runtime-perf.js"
+    "bench:runtime-perf": "node tools/bench-runtime-perf.js",
+    "patch:loading-screen": "node tools/patch-loading-screen.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

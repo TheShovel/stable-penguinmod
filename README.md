@@ -165,6 +165,12 @@ The two asset kinds then behave the way a packaged build makes them behave:
   normally hides.
 - **Sounds** hold their play block until the asset is ready, then start.
 
+Loads are **serialised into a single queue**, one delay each, so assets arrive
+one after another rather than all at the same moment. That is what a network
+fetch does: the browser only runs so many requests concurrently, so asking for a
+sprite's whole costume list does not deliver it instantly. With a 300 ms setting
+the first asset lands at ~300 ms, the second at ~600 ms, and so on.
+
 Waiting on the costume *block* instead would be wrong: the sprite would keep its
 old image during the delay and then change in one step, so there would be no
 pop-in at all, and the script would stall in a way packaged builds never do.

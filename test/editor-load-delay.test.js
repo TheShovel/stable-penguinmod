@@ -500,3 +500,94 @@ test("sounds still wait for the asset like a packaged build", async () => {
   assert.ok(Date.now() - started >= 55, "the play block waits for the sound");
   assert.deepEqual(plays, ["sid"]);
 });
+
+// A packaged build fetches over the network, so asking for several assets at
+// once does not deliver them at once: they queue. Giving each asset its own
+// timer made them all arrive together, which is what "they all load at once in
+// the same time" described.
+test("assets requested together arrive one after another", async () => {
+  const { window, runtime, costumes } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(80);
+  runtime.emit("PROJECT_START");
+
+  // Every costume is still deferred, so requesting them all at once is what a
+  // network burst looks like. They must settle one after another, not together.
+  const lazy = runtime.lazyAssets;
+  const arrivals = [];
+  const started = Date.now();
+  await Promise.all(
+    costumes.map((costume) =>
+      lazy.ensure(costume).then(() => {
+        arrivals.push(Date.now() - started);
+      })
+    )
+  );
+
+  assert.equal(arrivals.length, costumes.length);
+  assert.ok(
+    arrivals[1] - arrivals[0] >= 55,
+    `assets should be staggered, got arrivals ${arrivals.join(", ")}ms`
+  );
+  assert.ok(
+    arrivals[0] >= 55,
+    `the first should still wait one delay, got ${arrivals[0]}ms`
+  );
+});
+
+test("a sound and a costume share the same queue", async () => {
+  const { window, runtime, costumes, sprite } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(70);
+  runtime.emit("PROJECT_START");
+
+  const lazy = runtime.lazyAssets;
+  const order = [];
+  const started = Date.now();
+  const sound = lazy.ensure(sprite.sounds[0]).then(() => order.push("sound"));
+  const costume = lazy.ensure(costumes[0]).then(() => order.push("costume"));
+  await Promise.all([sound, costume]);
+  const elapsed = Date.now() - started;
+
+  // Two queued loads at 70ms each cannot both be done before ~140ms.
+  assert.ok(elapsed >= 120, `two loads should take two delays, took ${elapsed}ms`);
+  assert.deepEqual(order, ["sound", "costume"], "loads settle in request order");
+});
+
+test("switching the simulation off settles queued loads immediately", async () => {
+  const { window, runtime, target } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(5000);
+  runtime.emit("PROJECT_START");
+
+  const started = Date.now();
+  const pending = runtime._primitives.sound_play({}, { target });
+  await new Promise((r) => setTimeout(r, 30));
+
+  window.PenguinLoadDelay.setEnabled(false);
+  window.PenguinLoadDelay.clear();
+  await pending;
+
+  assert.ok(
+    Date.now() - started < 500,
+    "a queued load must not keep waiting after the simulation is switched off"
+  );
+});
+
+test("a new flag press does not inherit the previous queue", async () => {
+  const { window, runtime, target } = loadEditor();
+  window.PenguinLoadDelay.setEnabled(true);
+  window.PenguinLoadDelay.setDelayMs(5000);
+  runtime.emit("PROJECT_START");
+  const stale = runtime._primitives.sound_play({}, { target });
+
+  // Re-press the flag: the stale load must resolve so the new run starts clean.
+  window.PenguinLoadDelay.setDelayMs(40);
+  runtime.emit("PROJECT_START");
+  await stale;
+
+  const started = Date.now();
+  await runtime._primitives.sound_play({}, { target });
+  const waited = Date.now() - started;
+  assert.ok(waited < 500, `the new run should use the new delay, waited ${waited}ms`);
+});

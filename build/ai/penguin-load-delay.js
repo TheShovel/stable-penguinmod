@@ -149,13 +149,75 @@
     return assets.length;
   }
 
+  // ── Serial load queue ─────────────────────────────────────────────────────
+  //
+  // A packaged build fetches assets over the network, and the browser limits
+  // how many requests run at once. Asking for several costumes together
+  // therefore does not make them arrive together: they queue up and land one
+  // after another. Giving every asset its own timer made all of them finish at
+  // the same moment, which is the one thing a real load never does, so the
+  // simulation still could not show staggered pop-in.
+  //
+  // Every deferred load joins a single FIFO queue. One load runs at a time and
+  // takes `delayMs`, so the nth requested asset settles after n * delayMs.
+
+  var queue = {
+    waiting: [],
+    // Resolve handle of the load currently being timed, so flushing can settle
+    // it too. Its promise is already in flight and would otherwise never resolve.
+    current: null,
+    timer: null,
+  };
+
+  function enqueue(resolve) {
+    queue.waiting.push(resolve);
+    pumpQueue();
+  }
+
+  function pumpQueue() {
+    if (queue.current || !queue.waiting.length) return;
+    queue.current = queue.waiting.shift();
+    queue.timer = setTimeout(function () {
+      var resolve = queue.current;
+      queue.current = null;
+      queue.timer = null;
+      if (resolve) resolve();
+      pumpQueue();
+    }, state.delayMs);
+  }
+
+  /**
+   * Settle everything still queued. Used when the simulation is switched off or
+   * the flag is pressed again: without this the loads already in flight would
+   * keep waiting and hold their blocks.
+   */
+  function flushQueue() {
+    if (queue.timer !== null) {
+      clearTimeout(queue.timer);
+      queue.timer = null;
+    }
+    var pending = [];
+    if (queue.current) {
+      pending.push(queue.current);
+      queue.current = null;
+    }
+    pending = pending.concat(queue.waiting.splice(0, queue.waiting.length));
+    for (var i = 0; i < pending.length; i += 1) {
+      try {
+        pending[i]();
+      } catch (error) {
+        noop();
+      }
+    }
+  }
+
   // A loader that only waits. The asset itself is already loaded, so once this
   // resolves the primitive runs normally -- the point is the delay, not the
   // data.
   function makeWaitLoader() {
     return function () {
       return new Promise(function (resolve) {
-        setTimeout(resolve, state.delayMs);
+        enqueue(resolve);
       });
     };
   }
@@ -285,6 +347,10 @@
   function clearDeferrals(runtime) {
     var targets = runtime || state.runtime;
     if (!targets) return;
+    // Settle the queue first. A load already being timed holds the block (or
+    // the pop-in) waiting on its promise; clearing the loaders alone would leave
+    // that promise pending forever.
+    flushQueue();
     var assets = assetsOf(targets);
     for (var i = 0; i < assets.length; i += 1) {
       var entry = assets[i];
@@ -325,6 +391,9 @@
   function onProjectStart() {
     var runtime = state.runtime;
     if (!runtime) return;
+    // Any load left over from the previous run must not delay this one, and its
+    // timer would otherwise overlap the new queue.
+    flushQueue();
     if (!state.enabled) {
       // Flag pressed with the toggle off: make sure nothing from a previous run
       // is still deferred.

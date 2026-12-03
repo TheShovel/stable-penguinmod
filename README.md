@@ -386,6 +386,62 @@ npm run patch:context-menu
 
 Idempotent.
 
+## Trimming packaged bundles
+
+A packaged project's `script.js` is the whole scaffolding bundle: the VM, the
+renderer and storage, every built-in extension, and every bundled font. Most of
+that is dead weight for a given project. `tools/strip-packaged.js` removes what
+the project cannot use:
+
+- **Extensions** the project does not list and never loads dynamically, together
+  with their dependencies - dropping `jg3d`, `fr3d` and `pmOperatorsExpansion`
+  takes three.js, cannon.js and mathjs with them.
+- **Font families** the project never references. Families are found from the
+  project's SVG costumes (`font-family="..."`) and from the font value on any
+  `set font` block; if a project picks a font from a variable, or uses the
+  "random font" option, every family is kept.
+- **Duplicate font data**. The bundle carries three copies of
+  `scratch-render-fonts` (one per nested package). Byte-identical copies are
+  pointed at a single module, which the dead-code pass then removes.
+
+```bash
+npm run strip:packaged -- <packaged-project-dir> [options]
+```
+
+`<packaged-project-dir>` is a packager zip output: it must contain `script.js`
+and `assets/project.json`. The tool writes `script.min.js` next to the input by
+default (use `--in-place` to replace `script.js`, keeping a `.orig` backup, or
+`--out` to choose a path).
+
+It does not guess: it parses the bundle's webpack module map, rewrites the
+built-in extension registry to drop unused entries, then keeps only modules
+reachable from the entry point. Kept modules are copied byte for byte. Before
+writing it checks that every surviving `require` still resolves and that the
+bundle still parses, then serves the project to headless Chromium (when one is
+installed) to confirm the VM boots with the same targets, threads and blocks as
+the original.
+
+```
+Extensions dropped: ... jg3d, fr3d, music, pmOperatorsExpansion, ...
+Fonts kept:         Handwriting, Pixel, Sans Serif
+Modules:            866 -> 603
+Font data merged:   6 duplicate module(s)
+Size: 16.16 MB -> 5.54 MB (-10.62 MB, 65.7%)
+```
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--keep-all-fonts` | Do not prune font families. |
+| `--keep-all-extensions` | Do not prune built-in extensions. |
+| `--keep-extensions a,b` | Always keep these extension ids. |
+| `--no-dedupe-fonts` | Keep duplicate copies of font data. |
+| `--no-verify` | Skip the headless browser check. |
+| `--dry-run` | Analyse and report without writing. |
+
+The tool is idempotent: running it on its own output changes nothing.
+
 ## Tests
 
 ```bash
@@ -395,6 +451,10 @@ npm test
 The suite exercises the predictor with realistic block graphs, including a
 10,000-block performance case, plus the lazy asset shim, the Asset Loading
 extension, and the patcher.
+
+`test/strip-packaged.test.js` covers the bundle trimmer. Its unit tests build a
+small webpack bundle in memory; the integration tests run against `packertest/`
+(the packaged project fixture) and are skipped when that directory is absent.
 
 To run the integration test against a real project, point it at a **copy** of a
 PMP file:

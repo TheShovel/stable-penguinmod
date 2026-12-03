@@ -16,7 +16,8 @@
     "patch:editor-ui": "node tools/patch-editor-ui.js",
     "patch:context-menu": "node tools/patch-context-menu.js",
     "bench:runtime-perf": "node tools/bench-runtime-perf.js",
-    "patch:fast-start": "node tools/patch-fast-start.js"
+    "patch:fast-start": "node tools/patch-fast-start.js",
+    "strip:packaged": "node tools/strip-packaged.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

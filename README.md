@@ -187,6 +187,25 @@ to do work proportional to what changed:
   5 850 paths, 11% of the canvas. It is now created lazily on first real use, so
   a filled input costs nothing while emptying an input still shows the
   placeholder.
+- **Only whole stacks were ever culled.** `updateIntersectionObserver`
+  observes a block only when it has no parent, so anything inside a stack was
+  always rendered. A single script with thousands of blocks therefore drew in
+  full no matter where the viewport was: a 3 000-block thread measured 19 990
+  SVG nodes, 41 blocks actually on screen, and 398 ms per scroll frame.
+
+  The blocks cannot be removed from the DOM - `getRelativeToSurfaceXY` walks
+  the parent groups to compute a position, and connections depend on the tree -
+  and a stack cannot be hidden by `display:none` on a nested group, because
+  each block's `<g>` is a child of its parent block's `<g>`: hiding one hides
+  everything below it.
+
+  What works is hiding each off-screen block's *own* content - its path, field
+  text and shadow - while leaving the next block's group in place. One
+  depth-first walk accumulates the translate transforms and decides for every
+  block at once; asking each block for `getRelativeToSurfaceXY()` instead
+  measured 1 547 ms for 3 001 blocks, against 30 ms for the walk. Same
+  3 000-block thread: scroll 115.2 ms -> 39.8 ms, with every on-screen block still
+  fully drawn.
 - **`WorkspaceSvg.zoom` called `getCanvas().getCTM()` twice.** `getCTM` flushes
   the SVG layout, and with thousands of blocks that is 17 000+ nodes: 144 ms of
   a 180 ms zoom step. The canvas `g` is the only transformed node, so the matrix

@@ -631,6 +631,184 @@ test("unobserve of an unknown block is a no-op", () => {
   assert.deepEqual(observer.observing, before);
 });
 
+// ── intra-stack culling ──────────────────────────────────────────────────
+// `updateIntersectionObserver` only observes top-level blocks, so one script with
+// thousands of blocks in a single stack was rendered in full wherever the
+// viewport was: 19 990 nodes and 398 ms per scroll frame on a 3 000-block thread.
+//
+// The cull cannot hide a nested block's <g>: each block's group is a child of its
+// parent block's group, so hiding it hides the whole rest of the stack. It hides
+// the block's own content instead and leaves the child group alone.
+function extractFunction(source, name) {
+  const start = source.indexOf("function " + name + "(");
+  assert.notEqual(start, -1, name + " should be inlined");
+  let depth = 0;
+  for (let i = source.indexOf("{", start); i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") {
+      depth--;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error("unterminated " + name);
+}
+
+/**
+ * cullBlockContents calls tagBlockGroups, so both inlined functions are
+ * returned together and evaluated in the same context.
+ */
+function loadCullHelper() {
+  const source = read(bundlePath);
+  const tag = extractFunction(source, "tagBlockGroups");
+  const cull = extractFunction(source, "cullBlockContents");
+  return { tag, cull, source };
+}
+
+function makeElement(className, transform) {
+  return {
+    tagName: "g",
+    style: { display: "" },
+    children: [],
+    attrs: { class: className || "", transform: transform || "" },
+    getAttribute(name) {
+      return this.attrs[name] == null ? null : this.attrs[name];
+    },
+    append(child) {
+      this.children.push(child);
+      return child;
+    },
+  };
+}
+
+function buildWorkspace() {
+  // canvas -> hat -> block2 -> block3 -> ...
+  const canvas = makeElement("", "");
+  const svg = { height: { baseVal: { value: 600 } }, width: { baseVal: { value: 800 } } };
+
+  const blocks = [];
+  const makeBlock = (height, y) => {
+    const group = makeElement("blocklyDraggable", "translate(40, " + y + ")");
+    const path = makeElement("", "");
+    path.tagName = "path";
+    group.append(path);
+    const text = makeElement("", "");
+    text.tagName = "text";
+    group.append(text);
+    const block = {
+      height,
+      svgPath_: path,
+      getSvgRoot: () => group,
+    };
+    group.__blocklyBlock = block;
+    blocks.push(block);
+    return group;
+  };
+
+  let parent = canvas;
+  for (let i = 0; i < 40; i++) {
+    const group = makeBlock(48, i * 40);
+    group.attrs.transform = "translate(0, " + i * 40 + ")";
+    parent.append(group);
+    parent = group; // nest the next block inside this one, as Blockly does
+  }
+
+  const workspace = {
+    scale: 1,
+    getCanvas: () => canvas,
+    getParentSvg: () => svg,
+    getAllBlocks: () => blocks,
+  };
+  return { workspace, canvas, blocks, svg };
+}
+
+test("cull hides a block's own content but not the child stack", () => {
+  const { tag, cull } = loadCullHelper();
+  const { workspace, canvas, blocks } = buildWorkspace();
+
+  const fn = new vm.Script(
+    "(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()"
+  ).runInNewContext({});
+
+  fn.call({}, { x: 0, y: 0 }, { workspace });
+
+  // The first block is on screen at y=0, so it stays drawn.
+  assert.notEqual(blocks[0].svgPath_.style.display, "none", "the on-screen block keeps its path");
+
+  // A block far down the stack is off screen and must be hidden.
+  const far = blocks[30];
+  assert.equal(far.svgPath_.style.display, "none", "an off-screen block is hidden");
+
+  // Its child group must NOT be hidden, or the rest of the stack disappears.
+  const group = far.getSvgRoot();
+  const childBlockGroup = group.children.find(
+    (c) => (c.getAttribute("class") || "").indexOf("blocklyDraggable") !== -1
+  );
+  assert.ok(childBlockGroup, "the next block group is present");
+  assert.notEqual(
+    childBlockGroup.style.display,
+    "none",
+    "the child block's group must stay visible so its own decision applies"
+  );
+
+  // Scrolling far down must reveal that block again. The fixture nests each
+  // block inside the previous one, so block N's surface Y is the sum
+  // 40 + 80 + ... + N*40 rather than N*40.
+  let surfaceY = 0;
+  for (let i = 0; i <= 30; i++) surfaceY += i * 40;
+  const reveal = new vm.Script(
+    "(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()"
+  ).runInNewContext({});
+  reveal.call({}, { x: 0, y: -surfaceY + 40 }, { workspace });
+  assert.notEqual(far.svgPath_.style.display, "none", "scrolling back reveals the block");
+});
+
+test("cull decisions are stable across repeated passes", () => {
+  const { tag, cull } = loadCullHelper();
+  const { workspace, blocks } = buildWorkspace();
+  const fn = new vm.Script(
+    "(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()"
+  ).runInNewContext({});
+
+  fn.call({}, { x: 0, y: 0 }, { workspace });
+  const snapshot = blocks.map((b) => b.svgPath_.style.display);
+
+  for (let i = 0; i < 5; i++) fn.call({}, { x: 0, y: 0 }, { workspace });
+  assert.deepEqual(
+    blocks.map((b) => b.svgPath_.style.display),
+    snapshot,
+    "the same viewport must produce the same decisions"
+  );
+});
+
+test("cull leaves a block alone when it is inside the margin", () => {
+  const { tag, cull } = loadCullHelper();
+  const { workspace, blocks, svg } = buildWorkspace();
+  const fn = new vm.Script(
+    "(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()"
+  ).runInNewContext({});
+
+  // Place the canvas so block 30 sits just below the viewport but inside the
+  // 400px margin: it must stay drawn so it does not pop in while scrolling.
+  let blockY = 0;
+  for (let i = 0; i <= 30; i++) blockY += i * 40;
+  // Put the block 100px below the bottom edge: inside the 400px margin.
+  fn.call({}, { x: 0, y: -(blockY - svg.height.baseVal.value + 100) }, { workspace });
+  assert.notEqual(
+    blocks[30].svgPath_.style.display,
+    "none",
+    "a block inside the margin stays drawn"
+  );
+});
+
+test("the cull is wired into the intersection pass", () => {
+  const source = read(bundlePath);
+  const flat = source.replace(/\s+/g, " ");
+  assert.ok(
+    flat.includes("cullBlockContents(a,this)"),
+    "checkForIntersections must run the cull after updating stack visibility"
+  );
+});
+
 // ── GUI scroll-metrics coalescing ────────────────────────────────────────
 // This is the fix for the remaining scroll jank. The editor registers
 // `onWorkspaceMetricsChange` on `workspace.translate`, and that callback

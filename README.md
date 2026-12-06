@@ -2,8 +2,8 @@ Tested stable builds of PenguinMod
 
 # PenguinMod Desktop
 
-An Electron wrapper around the compiled PenguinMod editor, with a small built-in
-local assistant for block scripts. There is no account, key, server, or setup.
+An Electron wrapper around the compiled PenguinMod editor. There is no account,
+key, server, or setup.
 
 ## Run
 
@@ -14,41 +14,6 @@ npm start
 
 Build packages with `npm run build:linux`, `npm run build:appimage`, or
 `npm run build:deb`.
-
-## Built-in assistant
-
-Everything runs in the editor process and works offline.
-
-- **Tab** accepts the subtle “Next” prediction next to the block you are working
-  on. Predictions learn from existing scripts, hat blocks, and branch context
-  (loops, if branches, and broadcast scripts).
-- Empty **input sockets** also get predictions. Tab fills conditions, numbers,
-  text, and multi-input operator blocks using values already present in nearby
-  inputs where possible.
-- **Empty loop and if bodies** get an “Inside” prediction for the first
-  statement to put there, since a reporter cannot go in a statement socket.
-- Predictions are **context aware**. Inside `if <mouse clicked?>`, a nested `if`
-  suggests `touching mouse-pointer?`; inside `if <key pressed?>`, it suggests a
-  related condition instead of repeating the same block.
-- Input metadata is **discovered from the live editor**, not hard coded. At boot
-  and whenever the toolbox changes, the assistant inspects the real scratch-blocks
-  blocks to learn each input's shadow type, field name, dropdown values and
-  variable type. That covers extensions (pen, music, ...) and PenguinMod extras
-  automatically, so menus arrive as working dropdowns and colour inputs arrive
-  as colour pickers instead of blank text fields.
-- Discovery is **cached**. Block definitions only change when an extension is
-  loaded, so the headless probe runs once and is reused; only the flyout (which
-  carries per-sprite menus) is re-read. A refresh costs about 2 ms instead of
-  30-70 ms, which matters because it runs on every workspace and target update.
-- A block is only ever inserted if every required input and field could be
-  filled. Anything that cannot be built completely is skipped rather than left
-  as an empty shell.
-- The prediction chip is repositioned at most once per animation frame, and the
-  assistant does no work at all while you are just panning.
-- **Undo** on the prediction toast removes the inserted block.
-
-The assistant only predicts; it does not audit your project. The earlier
-static-analysis and block-marker system has been removed.
 
 ## Packaged projects: lazy asset loading
 
@@ -448,20 +413,9 @@ The tool is idempotent: running it on its own output changes nothing.
 npm test
 ```
 
-The suite exercises the predictor with realistic block graphs, including a
-10,000-block performance case, plus the lazy asset shim, the Asset Loading
-extension, and the patcher.
+The suite exercises the lazy asset shim, the Asset Loading extension, and the
+patcher.
 
 `test/strip-packaged.test.js` covers the bundle trimmer. Its unit tests build a
 small webpack bundle in memory; the integration tests run against `packertest/`
 (the packaged project fixture) and are skipped when that directory is absent.
-
-To run the integration test against a real project, point it at a **copy** of a
-PMP file:
-
-```bash
-PAI_REAL_PROJECT=/path/to/copy.pmp npm test
-```
-
-The test reads `project.json` from the copy and never writes to it. Without the
-variable, the real-project test is skipped.

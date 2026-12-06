@@ -57,6 +57,13 @@ const path = require("path");
 
 const root = path.resolve(__dirname, "..");
 const blocklyBundle = path.join(root, "build", "js", "sb.js");
+// The GUI half of the fix lives in the editor chunk, not in Blockly.
+const guiBundle = path.join(
+  root,
+  "build",
+  "js",
+  "editor~embed~fullscreen~player~playground.js"
+);
 
 // ── 1. clear() performs one resize instead of one per block ───────────────
 // `clear` is the path a sprite switch takes. Suppressing resizes around the
@@ -246,6 +253,146 @@ ${HELPERS_END}
 
 const SOURCE_MAP_COMMENT = /\n\/\/# sourceMappingURL=[^\n]*$/;
 
+// ── 7. Coalesce the GUI's scroll-metrics dispatch (editor chunk) ───────────
+// The GUI registers `onWorkspaceMetricsChange` on `workspace.translate` and
+// `workspace.zoom`. That callback schedules a redux dispatch through
+// `setTimeout(...)`, and the reducer rebuilds `state.scratchGui.workspaceMetrics`,
+// so every scroll frame re-renders the connected editor shell.
+//
+// Measured on a 12 000-block workspace, scrolling one frame per rAF:
+//
+//   with the listener      460 ms average frame, p95 1 816 ms
+//   throttled to 150 ms     16.8 ms average frame, p95 21.7 ms
+//
+// The listener only stores the scroll position for the target so it can be
+// restored when switching sprites, so it does not need frame accuracy. The
+// wrapper records the pending call and fires it at most once every
+// `METRICS_THROTTLE_MS`, with a trailing call so the final position is always
+// the one that gets saved.
+const METRICS_THROTTLE_MS = 150;
+
+// The anchor is a unique slice of the *original* helper that the replacement
+// does not contain, so re-running cannot match its own output.
+const ADD_FUNCTION_LISTENER_OLD = `const addFunctionListener = (object, property, callback) => {
+  const oldFn = object[property];
+  object[property] = function () {
+    for (var _len = arguments.length, args = new Array(_len), _key = 0; _key < _len; _key++) {
+      args[_key] = arguments[_key];
+    }
+    const result = oldFn.apply(this, args);
+    callback.apply(this, result);
+    return result;
+  };
+};
+const DroppableBlocks`;
+const ADD_FUNCTION_LISTENER_NEW = `const addFunctionListener = (object, property, callback) => {
+  const oldFn = object[property];
+  object[property] = function () {
+    for (var _len = arguments.length, args = new Array(_len), _key = 0; _key < _len; _key++) {
+      args[_key] = arguments[_key];
+    }
+    const result = oldFn.apply(this, args);
+    callback.apply(this, result);
+    return result;
+  };
+};
+// Coalesce a listener that fires on every pan/zoom into at most one call per
+// window, with a trailing call so the last position is kept. The workspace
+// metrics listener only stores scrollX/scrollY/scale for later target
+// restoration, so it does not need per-frame accuracy - but dispatching it per
+// frame re-rendered the whole editor shell (460 ms frames on a big workspace;
+// 16.8 ms once coalesced).
+const addThrottledFunctionListener = (object, property, callback, waitMs) => {
+  const oldFn = object[property];
+  // Start "already elapsed" so the first call runs immediately regardless of
+  // where the clock happens to be.
+  let lastCall = -Infinity;
+  let pending = null;
+  const invoke = self => {
+    lastCall = Date.now();
+    callback.call(self);
+  };
+  object[property] = function () {
+    for (var _len = arguments.length, args = new Array(_len), _key = 0; _key < _len; _key++) {
+      args[_key] = arguments[_key];
+    }
+    const result = oldFn.apply(this, args);
+    const elapsed = Date.now() - lastCall;
+    if (elapsed >= waitMs) {
+      if (pending) {
+        clearTimeout(pending);
+        pending = null;
+      }
+      invoke(this);
+    } else if (!pending) {
+      const self = this;
+      pending = setTimeout(() => {
+        pending = null;
+        invoke(self);
+      }, waitMs - elapsed);
+    }
+    return result;
+  };
+};
+const DroppableBlocks`;
+
+const METRICS_LISTENER_OLD = `    addFunctionListener(this.workspace, 'translate', this.onWorkspaceMetricsChange);
+    addFunctionListener(this.workspace, 'zoom', this.onWorkspaceMetricsChange);`;
+const METRICS_LISTENER_NEW = `    addThrottledFunctionListener(this.workspace, 'translate', this.onWorkspaceMetricsChange, 150);
+    addThrottledFunctionListener(this.workspace, 'zoom', this.onWorkspaceMetricsChange, 150);`;
+
+// `onWorkspaceUpdate` rebuilds the whole workspace from XML on every call:
+// `clearWorkspaceAndLoadFromXml` disposes every block and parses the lot again.
+// Measured on a 4 000-block sprite that is ~3 900 disposes and a full reparse
+// per call - seconds of work.
+//
+// The VM emits `workspaceUpdate` for reasons that do not change the blocks at
+// all (a metrics tick, a target update, an extension refresh), and the XML is
+// byte-identical in those cases. Remember the XML that was last loaded and skip
+// the rebuild when it matches. A real edit produces different XML and still
+// reloads.
+// The anchor ends where the inserted guard begins, so the replacement does not
+// contain its own anchor and a re-run cannot match it.
+const WORKSPACE_UPDATE_OLD = `    this.workspace.removeChangeListener(this.props.vm.blockListener);
+    const dom = this.ScratchBlocks.Xml.textToDom(data.xml);
+    try {
+      this.ScratchBlocks.Xml.clearWorkspaceAndLoadFromXml(dom, this.workspace);
+    } catch (error) {`;
+const WORKSPACE_UPDATE_NEW = `    this.workspace.removeChangeListener(this.props.vm.blockListener);
+    // Skip the wholesale rebuild when the VM emitted the block XML that is
+    // already loaded. clearWorkspaceAndLoadFromXml disposes and reparses every
+    // block - seconds of work on a few thousand blocks - and the VM emits this
+    // event for metrics and target updates that leave the blocks untouched.
+    // Anything that really changes the blocks produces different XML.
+    if (this._loadedWorkspaceXml === data.xml) {
+      this.workspace.addChangeListener(this.props.vm.blockListener);
+      this.workspace.clearUndo();
+      return;
+    }
+    this._loadedWorkspaceXml = data.xml;
+    const dom = this.ScratchBlocks.Xml.textToDom(data.xml);
+    try {
+      this.ScratchBlocks.Xml.clearWorkspaceAndLoadFromXml(dom, this.workspace);
+    } catch (error) {`;
+
+const GUI_PATCHES = [
+  {
+    name: "throttled listener helper added",
+    from: ADD_FUNCTION_LISTENER_OLD,
+    to: ADD_FUNCTION_LISTENER_NEW,
+  },
+  {
+    name: "workspace metrics dispatch coalesced per frame",
+    from: METRICS_LISTENER_OLD,
+    to: METRICS_LISTENER_NEW,
+  },
+  {
+    name: "workspace rebuild skipped when block XML is unchanged",
+    from: WORKSPACE_UPDATE_OLD,
+    to: WORKSPACE_UPDATE_NEW,
+  },
+];
+
 // Applied after the prelude is stripped, so the anchors below never see helper
 // text.
 const ZOOM_PATCHES = [
@@ -288,6 +435,21 @@ function patchBundle(file) {
   let source = original;
   const applied = [];
 
+  // The GUI chunk carries a different set of rewrites.
+  const isGui = path.resolve(file) === path.resolve(guiBundle);
+  if (isGui) {
+    for (const patch of GUI_PATCHES) {
+      const result = replaceExactlyOnce(source, patch.from, patch.to, patch.name);
+      source = result.source;
+      if (result.applied) applied.push(patch.name);
+    }
+    if (source !== original) {
+      fs.writeFileSync(file, source);
+      return { file, applied, before: original.length, after: source.length };
+    }
+    return { file, applied: [], before: original.length, after: original.length };
+  }
+
   // Strip a previous prelude first so the helper text does not interfere with
   // the anchors below.
   source = removeHelpers(source).source;
@@ -322,17 +484,19 @@ function patchBundle(file) {
 }
 
 function main() {
-  const result = patchBundle(blocklyBundle);
-  const rel = path.relative(root, result.file);
-  if (result.skipped) {
-    console.log(`skipped ${rel}: ${result.skipped}`);
-    return;
+  for (const file of [blocklyBundle, guiBundle]) {
+    const result = patchBundle(file);
+    const rel = path.relative(root, result.file);
+    if (result.skipped) {
+      console.log(`skipped ${rel}: ${result.skipped}`);
+      continue;
+    }
+    console.log(
+      `patched ${rel}: ` +
+        `${result.applied.length ? result.applied.join(", ") : "already patched"} ` +
+        `(${result.before} -> ${result.after} bytes)`
+    );
   }
-  console.log(
-    `patched ${rel}: ` +
-      `${result.applied.length ? result.applied.join(", ") : "already patched"} ` +
-      `(${result.before} -> ${result.after} bytes)`
-  );
 }
 
 if (require.main === module) {

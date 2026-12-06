@@ -556,6 +556,112 @@ test("unobserve of an unknown block is a no-op", () => {
   assert.deepEqual(observer.observing, before);
 });
 
+// ── GUI scroll-metrics coalescing ────────────────────────────────────────
+// This is the fix for the remaining scroll jank. The editor registers
+// `onWorkspaceMetricsChange` on `workspace.translate`, and that callback
+// dispatches a redux update through setTimeout; the reducer rebuilds
+// `scratchGui.workspaceMetrics`, so every scroll frame re-rendered the editor
+// shell. Measured on a 12 000-block workspace: 460 ms average frames with the
+// listener, 16.8 ms once coalesced.
+const guiBundlePath = path.join(
+  root,
+  "build",
+  "js",
+  "editor~embed~fullscreen~player~playground.js"
+);
+
+test("the GUI installs throttled metrics listeners", () => {
+  const source = read(guiBundlePath);
+  assert.ok(
+    source.includes("const addThrottledFunctionListener = (object, property, callback, waitMs) =>"),
+    "the throttled helper should be inlined"
+  );
+  assert.equal(
+    (source.match(/addThrottledFunctionListener\(this\.workspace/g) || []).length,
+    2,
+    "both translate and zoom should use the throttled helper"
+  );
+  assert.equal(
+    source.includes("addFunctionListener(this.workspace, 'translate'"),
+    false,
+    "the unthrottled translate listener should be gone"
+  );
+});
+
+test("the throttled helper fires once per window and keeps the trailing call", () => {
+  const source = read(guiBundlePath);
+  const start = source.indexOf(
+    "const addThrottledFunctionListener = (object, property, callback, waitMs) => {"
+  );
+  assert.notEqual(start, -1, "helper should be present");
+  let depth = 0;
+  let end = -1;
+  for (let i = source.indexOf("{", start); i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  const decl = source.slice(start, end);
+
+  // Run it with a fake timer so the window behaviour is deterministic.
+  const timers = [];
+  const context = {
+    setTimeout: (fn, ms) => {
+      const handle = { fn, ms };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimeout: (handle) => {
+      const index = timers.indexOf(handle);
+      if (index !== -1) timers.splice(index, 1);
+    },
+    Date: { now: () => context.__now },
+    __now: 0,
+  };
+  // `decl` is `const addThrottledFunctionListener = (...) => {...};`; evaluate
+  // just the arrow function and hand back the result.
+  const body = decl.slice(decl.indexOf("=") + 1).replace(/;\s*$/, "");
+  const addThrottled = new vm.Script(`(${body})`).runInNewContext(context);
+
+  let calls = 0;
+  const target = {
+    translate() {
+      return "result";
+    },
+  };
+  addThrottled(target, "translate", () => calls++, 150);
+
+  // The wrapped function still runs and still returns the original result.
+  assert.equal(target.translate(), "result", "the wrapped call must keep its result");
+
+  // First call is immediate (lastCall starts at 0).
+  assert.equal(calls, 1, "the first call runs immediately");
+
+  // Rapid calls inside the window must not dispatch again.
+  context.__now = 20;
+  target.translate();
+  target.translate();
+  target.translate();
+  assert.equal(calls, 1, "calls inside the window are coalesced");
+  assert.equal(timers.length, 1, "exactly one trailing timer is scheduled");
+
+  // Advancing past the window fires the trailing call exactly once.
+  context.__now = 150;
+  const pending = timers.shift();
+  pending.fn();
+  assert.equal(calls, 2, "the trailing call runs once");
+
+  // And a call after the window runs immediately again.
+  context.__now = 400;
+  target.translate();
+  assert.equal(calls, 3, "a call after the window is immediate");
+});
+
 // ── workspace render ─────────────────────────────────────────────────────
 test("workspace render only re-renders blocks that were not rendered", () => {
   const source = read(bundlePath);

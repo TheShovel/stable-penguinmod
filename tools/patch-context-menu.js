@@ -1,8 +1,8 @@
 "use strict";
 
 /**
- * Fix the "colored context menus" addon when a theme paints blocks with
- * outlines instead of fills.
+ * Fix the "colored context menus" addon when a block is painted with an
+ * outline instead of a fill.
  *
  * The addon colours Blockly's right-click menu from the block's SVG fill:
  *
@@ -13,15 +13,18 @@
  * !important`. `removeAlpha` is just `hex.substring(0, 7)`, which assumes the
  * fill is a hex colour.
  *
- * The code-syntax theme draws blocks as outlines: every block path has
- * `fill="none"` and the real colour lives in `stroke`. So the variable becomes
- * the literal string "none", `background-color: none` is invalid CSS, the
+ * A block path can legitimately have `fill="none"` with the colour in `stroke`
+ * (an outline drawn by a theme or by CSS). Then the variable becomes the
+ * literal string "none", `background-color: none` is invalid CSS, the
  * declaration is dropped, and the menu renders fully transparent.
  *
  * The fix resolves the colour defensively: use the fill when it is a real hex
  * colour, otherwise fall back to the stroke, otherwise read the computed
  * stroke. When nothing usable is found the variable is left unset so the
  * addon's stylesheet has no effect and the menu keeps its normal background.
+ *
+ * This repo no longer ships its own outline theme, but the assumption the
+ * addon makes is still wrong for any outline-styled block, so the fix stays.
  *
  * Idempotent: a second run detects the patched text and does nothing.
  */

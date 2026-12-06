@@ -23115,6 +23115,44 @@ const addFunctionListener = (object, property, callback) => {
     return result;
   };
 };
+// Coalesce a listener that fires on every pan/zoom into at most one call per
+// window, with a trailing call so the last position is kept. The workspace
+// metrics listener only stores scrollX/scrollY/scale for later target
+// restoration, so it does not need per-frame accuracy - but dispatching it per
+// frame re-rendered the whole editor shell (460 ms frames on a big workspace;
+// 16.8 ms once coalesced).
+const addThrottledFunctionListener = (object, property, callback, waitMs) => {
+  const oldFn = object[property];
+  // Start "already elapsed" so the first call runs immediately regardless of
+  // where the clock happens to be.
+  let lastCall = -Infinity;
+  let pending = null;
+  const invoke = self => {
+    lastCall = Date.now();
+    callback.call(self);
+  };
+  object[property] = function () {
+    for (var _len = arguments.length, args = new Array(_len), _key = 0; _key < _len; _key++) {
+      args[_key] = arguments[_key];
+    }
+    const result = oldFn.apply(this, args);
+    const elapsed = Date.now() - lastCall;
+    if (elapsed >= waitMs) {
+      if (pending) {
+        clearTimeout(pending);
+        pending = null;
+      }
+      invoke(this);
+    } else if (!pending) {
+      const self = this;
+      pending = setTimeout(() => {
+        pending = null;
+        invoke(self);
+      }, waitMs - elapsed);
+    }
+    return result;
+  };
+};
 const DroppableBlocks = Object(_lib_drop_area_hoc_jsx__WEBPACK_IMPORTED_MODULE_17__["default"])([_lib_drag_constants__WEBPACK_IMPORTED_MODULE_18__["default"].BACKPACK_CODE])(_components_blocks_blocks_jsx__WEBPACK_IMPORTED_MODULE_11__["default"]);
 class Blocks extends react__WEBPACK_IMPORTED_MODULE_5___default.a.Component {
   constructor(props) {
@@ -23202,8 +23240,8 @@ class Blocks extends react__WEBPACK_IMPORTED_MODULE_5___default.a.Component {
     };
 
     // @todo change this when blockly supports UI events
-    addFunctionListener(this.workspace, 'translate', this.onWorkspaceMetricsChange);
-    addFunctionListener(this.workspace, 'zoom', this.onWorkspaceMetricsChange);
+    addThrottledFunctionListener(this.workspace, 'translate', this.onWorkspaceMetricsChange, 150);
+    addThrottledFunctionListener(this.workspace, 'zoom', this.onWorkspaceMetricsChange, 150);
     this.attachVM();
     // Only update blocks/vm locale when visible to avoid sizing issues
     // If locale changes while not visible it will get handled in didUpdate
@@ -23441,6 +23479,17 @@ class Blocks extends react__WEBPACK_IMPORTED_MODULE_5___default.a.Component {
 
     // Remove and reattach the workspace listener (but allow flyout events)
     this.workspace.removeChangeListener(this.props.vm.blockListener);
+    // Skip the wholesale rebuild when the VM emitted the block XML that is
+    // already loaded. clearWorkspaceAndLoadFromXml disposes and reparses every
+    // block - seconds of work on a few thousand blocks - and the VM emits this
+    // event for metrics and target updates that leave the blocks untouched.
+    // Anything that really changes the blocks produces different XML.
+    if (this._loadedWorkspaceXml === data.xml) {
+      this.workspace.addChangeListener(this.props.vm.blockListener);
+      this.workspace.clearUndo();
+      return;
+    }
+    this._loadedWorkspaceXml = data.xml;
     const dom = this.ScratchBlocks.Xml.textToDom(data.xml);
     try {
       this.ScratchBlocks.Xml.clearWorkspaceAndLoadFromXml(dom, this.workspace);

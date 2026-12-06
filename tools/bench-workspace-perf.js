@@ -436,6 +436,52 @@ const MEASURE = `(async () => {
 
   out.workspaceToDomMs = time(3, () => sb.Xml.workspaceToDom(ws));
 
+  // ── Real frame cadence (the number a user feels) ────────────────────
+  // Driven one step per animation frame, with the GUI's listeners attached.
+  // This is what distinguishes "each call is fast" from "scrolling is smooth".
+  if (guiListener) vm.addListener("workspaceUpdate", guiListener);
+  const measureScrollCadence = async (frames) => {
+    const intervals = [];
+    await new Promise((resolve) => {
+      let last = performance.now();
+      let n = 0;
+      const tick = () => {
+        const now = performance.now();
+        intervals.push(now - last);
+        last = now;
+        ws.scrollY -= 6;
+        ws.translate(ws.scrollX, ws.scrollY);
+        if (ws.scrollbar) ws.scrollbar.set(ws.scrollX, ws.scrollY);
+        if (++n < frames) requestAnimationFrame(tick);
+        else resolve();
+      };
+      requestAnimationFrame(tick);
+    });
+    intervals.shift();
+    const sorted = [...intervals].sort((a, b) => a - b);
+    return {
+      avg: +(intervals.reduce((a, b) => a + b, 0) / intervals.length).toFixed(1),
+      p50: +sorted[Math.floor(sorted.length * 0.5)].toFixed(1),
+      p95: +sorted[Math.floor(sorted.length * 0.95)].toFixed(1),
+      max: +sorted[sorted.length - 1].toFixed(1),
+    };
+  };
+  // Frame cadence must be read on the workspace the editor actually left
+  // behind, after it settles: a synchronous repopulate races the GUI's own
+  // render and measures nothing. Reload through the VM if the workspace is
+  // empty, then wait for it to settle.
+  if (ws.getAllBlocks().length === 0) {
+    await vm.loadProject(__benchProject);
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  out.scrollCadenceBlocks = ws.getAllBlocks().length;
+  out.scrollCadence = await measureScrollCadence(90);
+  out.scrollCadenceBlocksAfter = ws.getAllBlocks().length;
+  out.scrollCadenceValid = out.scrollCadenceBlocks > 0 && out.scrollCadenceBlocksAfter > 0;
+  out.scrollCadenceAvg = out.scrollCadence.avg;
+  out.scrollCadenceP95 = out.scrollCadence.p95;
+  if (guiListener) vm.removeListener("workspaceUpdate", guiListener);
+
   // 60 fps leaves 16.7 ms per frame for everything, not just one call.
   out.frameBudgetMs = 16.7;
   out.verdict = {
@@ -547,6 +593,9 @@ function printResult(result) {
     ["getMetrics", `${result.getMetricsMs} ms`],
     ["getBlocksBoundingBox", `${result.boundingBoxMs} ms`],
     ["intersection cull", `${result.cullMs} ms`],
+    ["-- real frame cadence (60fps = 16.7) --", ""],
+    ["scroll avg / p95", `${result.scrollCadence.avg} / ${result.scrollCadence.p95} ms`],
+    ["  (valid run)", String(result.scrollCadenceValid)],
     ["-- serialisation --", ""],
     ["workspaceToDom", `${result.workspaceToDomMs} ms`],
   ];
@@ -601,6 +650,10 @@ async function main() {
       ["workspaceRenderMs", "workspace.render"],
       ["createBlockMs", "create block"],
       ["workspaceToDomMs", "workspaceToDom"],
+    ];
+    const cadenceKeys = [
+      ["scrollCadenceAvg", "scroll frame avg"],
+      ["scrollCadenceP95", "scroll frame p95"],
     ];
     for (const [key, label] of keys) {
       const before = baseline[key];

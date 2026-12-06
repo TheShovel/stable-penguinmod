@@ -5,9 +5,13 @@
  *
  * The "colored context menus" addon reads a block's SVG fill to colour Blockly's
  * right-click menu. `removeAlpha` is `hex.substring(0, 7)`, which assumes a hex
- * colour. The code-syntax theme outlines blocks (`fill="none"`, colour in
- * `stroke`), so the variable became the string "none", `background-color: none`
- * was dropped as invalid, and the menu rendered transparent.
+ * colour. A block path can legitimately have `fill="none"` with the colour in
+ * `stroke` (an outline drawn by a theme or by CSS), and then the variable became
+ * the string "none", `background-color: none` was dropped as invalid, and the
+ * menu rendered transparent.
+ *
+ * The repo's own outline theme has since been removed, but the addon still
+ * assumes a hex fill, so the defensive resolver stays.
  */
 
 const test = require("node:test");
@@ -83,7 +87,7 @@ test("named colours are accepted but 'none' is not", () => {
 
 test("the outlined-block case resolves to the stroke colour", () => {
   const asColor = loadResolver();
-  // What the code-syntax theme actually emits.
+  // What an outline-styled block actually emits.
   const fillAttr = "none";
   const strokeAttr = "#9966FF";
   const resolved = asColor(fillAttr) || asColor(strokeAttr);

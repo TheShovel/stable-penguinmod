@@ -204,6 +204,37 @@ step goes from 191 ms to 0.14 ms and `workspace.render` from 199 ms to 0.8 ms.
 `clear` is dominated by tearing down the SVG nodes and is left as it was apart
 from the redundant resizes.
 
+### The editor's own scroll listener
+
+Fixing Blockly was only half of it. The GUI registers
+`onWorkspaceMetricsChange` on `workspace.translate` and `workspace.zoom`, and
+that callback schedules a redux dispatch. The reducer rebuilds
+`state.scratchGui.workspaceMetrics`, which re-renders the connected editor
+shell - on every scroll frame. Measured with 3 950 blocks, scrolling one step
+per animation frame: **460 ms average frame, p95 1 816 ms**.
+
+That listener only stores the scroll position so it can be restored when
+switching sprites; it does not need frame accuracy. `tools/patch-workspace-perf.js`
+also rewrites the editor chunk so the listener is coalesced to at most one call
+per 150 ms, with a trailing call so the final position is still saved. The same
+scroll then averages 16.8 ms with a 21.7 ms p95.
+
+### Unchanged block XML no longer rebuilds the workspace
+
+`Blocks.onWorkspaceUpdate` calls `clearWorkspaceAndLoadFromXml` unconditionally,
+which disposes every block and re-parses the XML. The VM emits `workspaceUpdate`
+for events that do not touch the blocks at all - a metrics tick, a target
+update, an extension refresh - and the XML is byte-identical in those cases.
+Rebuilding a 4 000-block sprite is ~3 900 disposes and a full reparse.
+
+The editor chunk now remembers the XML it last loaded and skips the rebuild when
+the incoming XML matches. Anything that really changes the blocks produces
+different XML and still reloads.
+
+Both editor-half rewrites live in
+`build/js/editor~embed~fullscreen~player~playground.js` and are applied by the
+same `npm run patch:workspace-perf`.
+
 ### Project load
 
 `vm.loadProject` splits into two halves. The VM half deserializes the project
@@ -295,10 +326,11 @@ widgetDiv.style.setProperty("--sa-contextmenu-bg", fill);
 // stylesheet: background-color: var(--sa-contextmenu-bg) !important;
 ```
 
-The code-syntax theme draws blocks as **outlines**: every block path has
-`fill="none"` and the real colour is in `stroke`. So the variable became the
-literal string `none`, `background-color: none` is invalid CSS, the declaration
-was dropped, and the menu rendered fully transparent.
+The addon assumes every block `fill` is a hex colour. That is true for stock
+Scratch blocks, but a block path can legitimately have `fill="none"` with the
+colour in `stroke` (an outline rendered by a theme or by CSS). In that case the
+variable became the literal string `none`, `background-color: none` is invalid
+CSS, the declaration was dropped, and the menu rendered fully transparent.
 
 `tools/patch-context-menu.js` makes the addon resolve the colour defensively:
 the fill when it is a real colour, otherwise the stroke, otherwise the computed
@@ -306,11 +338,24 @@ stroke. If nothing usable is found the variable is left unset, so the stylesheet
 has no effect and the menu keeps its normal background instead of going
 transparent.
 
+This was originally written for the repo's own "code syntax" block theme, which
+drew every block as an outline. That theme has been removed - the editor uses
+stock Scratch block appearance again - but the addon fix stays, because the
+assumption it corrects is still wrong for any outline-styled block.
+
 ```bash
 npm run patch:context-menu
 ```
 
 Idempotent.
+
+### Block appearance
+
+This build ships no custom block theme. `build/theme/` (the "code syntax" theme
+that turned blocks into square outlines with monospace pseudo-code labels such
+as `onFlag()` and `mv(`) was removed, and `build/editor.html` no longer loads
+it. Blocks use the stock Scratch look: rounded corners, filled colours, the
+normal labels.
 
 ## Trimming packaged bundles
 

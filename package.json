@@ -11,13 +11,15 @@
     "build:linux": "electron-builder --linux",
     "build:appimage": "electron-builder --linux AppImage",
     "build:deb": "electron-builder --linux deb",
-    "patch:lazy-assets": "node tools/patch-lazy-assets.js",
     "patch:runtime-perf": "node tools/patch-runtime-perf.js",
+    "patch:workspace-perf": "node tools/patch-workspace-perf.js",
     "patch:editor-ui": "node tools/patch-editor-ui.js",
     "patch:context-menu": "node tools/patch-context-menu.js",
     "bench:runtime-perf": "node tools/bench-runtime-perf.js",
+    "bench:workspace-perf": "node tools/bench-workspace-perf.js",
     "patch:fast-start": "node tools/patch-fast-start.js",
-    "strip:packaged": "node tools/strip-packaged.js"
+    "strip:packaged": "node tools/strip-packaged.js",
+    "strip:asset-manager": "node tools/strip-asset-manager.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

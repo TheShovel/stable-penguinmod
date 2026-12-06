@@ -15,154 +15,18 @@ npm start
 Build packages with `npm run build:linux`, `npm run build:appimage`, or
 `npm run build:deb`.
 
-## Packaged projects: lazy asset loading
+## Packaged projects: asset loading
 
-The editor loads every costume and sound up front. Packaged projects built with
-this packager do not: they keep each asset's metadata (names, ids, rotation
-centres, sample rates) but fetch and decode the bytes only when the asset is
-first used. For a project with hundreds of assets that turns a multi-second
-load into an instant one.
+Assets are loaded eagerly. The packed runtime used to defer costume and sound
+bytes behind a lazy-load shim, with an **Asset Loading** extension exposing
+`preload ...` / `... loaded?` blocks. That system is gone: `vm.loadProject`
+now deserializes and decodes every asset up front, exactly like the editor,
+so there is one code path and no deferred state to reason about.
 
-Nothing needs to be configured. If a switch or sound happens before its asset is
-ready, the load starts immediately and is applied as soon as it arrives, so the
-worst case is a costume appearing a frame later.
-
-### Asset Loading blocks
-
-Packaged projects (and the editor) include an **Asset Loading** category:
-
-| Block | Purpose |
-| --- | --- |
-| `preload every costume and sound` | Load everything, e.g. on the title screen. |
-| `preload costume [name]` | Load one costume of the current sprite. |
-| `preload sound [name]` | Load one sound of the current sprite. |
-| `preload all assets of [sprite]` | Load a whole sprite, useful for a boss or level. |
-| `costume [name] loaded?` / `sound [name] loaded?` | Check without waiting. |
-| `assets still loading` | How many assets are deferred or in flight. |
-| `all assets loaded?` | True once nothing is pending. |
-| `wait until all assets are loaded` | Load everything and wait. |
-
-Use them before timing-sensitive moments, for example preloading a sound so it
-plays with no delay on the first hit. In the editor nothing is deferred, so the
-`loaded?` blocks report true and the preload blocks return immediately - projects
-behave identically in both places.
-
-Scripts do not have to call these blocks to be correct. `play sound`, `switch
-costume` and the other asset-touching blocks wait for a deferred asset to finish
-loading before they run, so a sound started on the first frame still plays.
-
-### Assets that are still loading
-
-A deferred asset has a loader attached; once that loader starts it is removed
-and the asset is *in flight* until it resolves. "Still loading" therefore means
-**deferred or in flight**, and every place that asks the question checks both:
-
-- the `play sound` / `switch costume` wrappers wait for a load already in
-  progress instead of running against an unset `soundId`/`skinId`;
-- concurrent plays join one shared load rather than each starting their own;
-- `assets still loading` and `all assets loaded?` count in-flight assets;
-- `costume [name] loaded?` / `sound [name] loaded?` report false while loading.
-
-Checking only for the pending loader was wrong: a second access during a load
-saw no loader and treated the asset as ready, which made a sound started during
-its own load play silently.
-
-### The shared `util`
-
-When a wrapper defers a primitive, it must not hand the original `util` back to
-it later. `util.target` is a getter returning `this.thread.target`, and in
-compiled scripts `util` is the single `CompatibilityLayerBlockUtility` shared by
-every script -- its `thread` is reassigned for each block that runs. Resuming
-after an await therefore ran the primitive against whichever block ran most
-recently:
-
-- the sound played with another sprite's volume and effects, which sounds like
-  stale or "old" properties;
-- if that sprite had no sound of the same name, `_getSoundIndex` returned `-1`
-  and the play was dropped entirely, so the game went quiet.
-
-`pinTarget` copies `util` and redefines only `target` to the target captured
-when the block ran. Everything else (`sequencer`, branch state) stays live
-through the prototype chain.
-
-### How it works
-
-- `build/packager-app/scaffolding/lazy-assets.js` is the runtime shim. It is
-  inlined into `scaffolding-min.js` and `scaffolding-full.js` by
-  `tools/patch-lazy-assets.js`, which also rewrites the sb3/sb2 deserializers to
-  register deferred loaders instead of loading immediately.
-- `build/ai/extensions/asset-loading.js` implements the blocks. The editor
-  registers it as a builtin extension; packaged projects get the same file
-  inlined into their bundle.
-
-Registration has to happen **before the project is deserialized**. A project
-using these blocks lists `penguinAssetLoading` among its extension ids, and
-`Runtime#installTargets` resolves those ids through
-`ExtensionManager#isBuiltinExtension` while loading. Registering afterwards is
-too late and the load fails with `Unknown extension: penguinAssetLoading`. The
-extension also cannot self-register in a packaged runtime, because its
-`Scratch.extensions` global only exists while an unsandboxed extension is being
-loaded. `enable()` therefore calls `addBuiltinExtension` up front, and
-`loadProject` re-asserts it before deserializing.
-
-Regenerate the packaged runtime after changing either file:
-
-```bash
-npm run patch:lazy-assets
-```
-
-The patch is idempotent and only touches `build/packager-app/scaffolding/*`, so
-the editor keeps its eager loading.
-
-### Testing load latency in the editor
-
-The editor loads everything up front, so a project that stutters or drops a
-sound while assets arrive when packaged looks fine here. To reproduce it, click
-the clock button in the stage header (next to the small/large/fullscreen
-controls), tick **Simulate load delay**, and press the green flag. The button is
-ringed in blue while the simulation is active.
-
-The two asset kinds then behave the way a packaged build makes them behave:
-
-- **Costumes** switch immediately, but the image is withheld. The sprite
-  disappears for the configured time and then pops back in wearing the new
-  costume. This is the visible pop-in that packaged projects have and the editor
-  normally hides.
-- **Sounds** hold their play block until the asset is ready, then start.
-
-Loads are **serialised into a single queue**, one delay each, so assets arrive
-one after another rather than all at the same moment. That is what a network
-fetch does: the browser only runs so many requests concurrently, so asking for a
-sprite's whole costume list does not deliver it instantly. With a 300 ms setting
-the first asset lands at ~300 ms, the second at ~600 ms, and so on.
-
-Waiting on the costume *block* instead would be wrong: the sprite would keep its
-old image during the delay and then change in one step, so there would be no
-pop-in at all, and the script would stall in a way packaged builds never do.
-That is why the costume primitives are unwrapped again after the shim installs
-them and the renderer suppresses the skin instead.
-
-It is remembered across reloads, and `window.PenguinLoadDelay.setDelayMs(1500)`
-works from the console for a quick change.
-
-The button is a real stage-header button using the editor's own classes, and the
-popover uses the theme's `--text-primary` and surface tokens, so it follows the
-light and dark themes like the rest of the UI. The popover is fixed-positioned
-because the GUI's flex wrapper sets `overflow: hidden`, which clipped it when it
-was absolutely positioned inside the header.
-
-The checkbox drives the real shim rather than a copy of the behaviour, so what
-you see is the same code path packaged projects run:
-
-- `build/packager-app/scaffolding/lazy-assets.js` is also loaded by
-  `build/editor.html`, so `ScaffoldingLazyAssets.enable(runtime)` is available.
-- `build/ai/penguin-load-delay.js` listens for `PROJECT_START`, and on each flag
-  marks every costume and sound deferred with a loader that only waits. Nothing
-  is unloaded, so the editor itself is unaffected and clearing the deferrals
-  restores instant access.
-
-The simulator is editor-only and is never included in the packaged bundles; a
-test asserts that.
+`tools/strip-asset-manager.js` is the migration that removed it - it reverts
+the four deserializer call sites to eager loading and deletes the inlined
+shim. It is idempotent and is kept so older packaged bundles can be cleaned
+the same way.
 
 ### Fast start: no loading screen
 
@@ -274,6 +138,103 @@ before this work (pass a ref to compare against something else); comparing to
 | Monitor thread count (240 threads) | 354 ms | 92 ms | 3.8x |
 | Glow pass (200 threads) | 3.57 s | 0 | removed |
 | Texture filtering (200 frames × 100 sprites) | 40 000 GL calls | 200 | 200x fewer |
+
+## Block workspace performance
+
+The block workspace is scratch-blocks, which ships as part of the compiled
+`build/js/sb.js` bundle. There is no Blockly source in this repo, so
+`tools/patch-workspace-perf.js` applies surgical rewrites to the shipped code,
+the same way the runtime patcher does.
+
+The problem is not micro-optimisation. With a few thousand blocks in one sprite,
+several routines do work proportional to the whole workspace when they only need
+to do work proportional to what changed:
+
+- **`Workspace.clear` disposed blocks one at a time, and every dispose called
+  `resizeContents`.** Clearing 4 000 blocks meant 4 000 scrollbar resizes.
+  Resizes are now suppressed for the duration and performed once. This is the
+  path every sprite switch takes.
+- **`getBlocksBoundingBox` walked every top-level block and recursed each
+  stack**, and `getMetrics` calls it several times per scroll and zoom event.
+  The box is memoised and invalidated by `resizeContents`, `moveBy` and `clear`.
+- **`getHeightWidth` recursed through the rest of the stack**, and
+  `renderCompute_` asks each statement input's child for its height, so
+  rendering an L-block stack was O(L²). A 80-block stack made 162 calls. The
+  subtree height is memoised and dropped in `setParent` (the single choke point
+  for connect/disconnect) and in `renderDraw_`.
+
+  The memo caches the arithmetic, not the object. Callers legitimately mutate
+  what they get back: `IntersectionObserver.checkForIntersections` does
+  `size.width *= scale; size.height *= scale` on every cull pass, and
+  `DropDownDiv.position_` does the same. Returning the cached object therefore
+  scaled the stored value again on each pass - a 960 px stack read 134 px after
+  five pans, and the cull then hid stacks that were plainly on screen, which
+  looked like blocks flickering in and out. Each call now returns a fresh
+  object. `getBlocksBoundingBox` does the same for the same reason, even though
+  no current caller mutates it.
+- **`WorkspaceSvg.render` re-rendered every block**, including blocks that were
+  already drawn, and it runs on every `setVisible(true)` - every time the Code
+  tab is shown. It now renders only blocks that are not yet rendered;
+  `BlockSvg.render` already walks the parent chain for those.
+- **`IntersectionObserver.observe`/`unobserve` scanned the list with
+  `indexOf`/`filter`**, so building a workspace with N stacks cost O(N²) in
+  bookkeeping. They keep a `Set` index alongside the array.
+- **`WorkspaceSvg.zoom` called `getCanvas().getCTM()` twice.** `getCTM` flushes
+  the SVG layout, and with thousands of blocks that is 17 000+ nodes: 144 ms of
+  a 180 ms zoom step. The canvas `g` is the only transformed node, so the matrix
+  is built from its `transform` attribute instead, and invalidated in
+  `translate`.
+
+Measured with `tools/bench-workspace-perf.js` on a sprite of 3 950 rendered
+blocks (17 850 SVG elements), before and after:
+
+| Operation | Before | After | Result |
+| --- | --- | --- | --- |
+| Zoom step | 160 ms | 0.14 ms | 100% |
+| `workspace.render` (tab show) | 153 ms | 0.6 ms | 100% |
+| Pan frame | 0.51 ms | 0.04 ms | 92% |
+| Drag block | 0.40 ms | 0.11 ms | 73% |
+| Create block | 3.9 ms | 1.7 ms | 57% |
+| `workspace.clear` | 170 ms | 161 ms | 5% |
+
+Every frame-level operation now fits inside the 16.7 ms a 60 fps frame allows.
+The same fixes hold at larger sizes: with 20 000 blocks across 8 sprites the zoom
+step goes from 191 ms to 0.14 ms and `workspace.render` from 199 ms to 0.8 ms.
+
+`clear` is dominated by tearing down the SVG nodes and is left as it was apart
+from the redundant resizes.
+
+### Project load
+
+`vm.loadProject` splits into two halves. The VM half deserializes the project
+JSON; the workspace half is the GUI building blocks for the editing target. The
+benchmark reports both (`vm.loadProject (total)`, `vm only`, `workspace build`).
+
+At 20 000 blocks the workspace build went from 953 ms to 723 ms. That half is
+now bound by per-block cost: every block allocates SVG nodes, creates fields,
+looks up tooltips and binds mouse handlers in `Blockly.Field.init` and
+`domToBlockHeadless_`. Those are the same calls the editor needs for a block to
+be editable, so they cannot be removed without changing behaviour - the win
+comes from the caches above (`getHeightWidth`, the bounding box, the field width
+cache) and from not re-rendering blocks that are already drawn.
+
+The VM half is dominated by the deserializer in the vendor bundle, not by
+Blockly.
+
+```bash
+npm run patch:workspace-perf
+npm run bench:workspace-perf                    # current build
+npm run bench:workspace-perf -- --baseline-ref HEAD   # before/after
+```
+
+The benchmark drives the real editor in headless Chromium over the DevTools
+protocol, injects a generated project of a chosen size (`--blocks`, `--sprites`,
+`--stack`) and reports load, sprite-switch and per-frame costs. It needs a
+Chromium binary; set `CHROME_BIN` to override discovery.
+
+The patcher is idempotent and each rewrite is anchored on exact upstream text
+and must match exactly once, so a bundle built from different sources fails
+loudly rather than being silently mangled.
 
 ## Editor UI
 
@@ -413,9 +374,9 @@ The tool is idempotent: running it on its own output changes nothing.
 npm test
 ```
 
-The suite exercises the lazy asset shim, the Asset Loading extension, and the
-patcher.
-
 `test/strip-packaged.test.js` covers the bundle trimmer. Its unit tests build a
 small webpack bundle in memory; the integration tests run against `packertest/`
 (the packaged project fixture) and are skipped when that directory is absent.
+
+`test/workspace-perf.test.js` covers the workspace and project-load patcher, and
+`test/strip-asset-manager.test.js` covers the asset-manager removal.

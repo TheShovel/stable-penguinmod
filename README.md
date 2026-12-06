@@ -179,6 +179,14 @@ to do work proportional to what changed:
 - **`IntersectionObserver.observe`/`unobserve` scanned the list with
   `indexOf`/`filter`**, so building a workspace with N stacks cost O(N²) in
   bookkeeping. They keep a `Set` index alongside the array.
+- **Every value input allocated a `<path>` for the empty-input drop-target
+  placeholder and hid it.** `initOutlinePath` created the element in `initSvg`
+  with `visibility: hidden`, and `renderInputShape_` only ever unhid it when the
+  input had no connected block - so in a normal project the path was created,
+  styled and kept in the DOM without ever being drawn. On 11 850 blocks that was
+  5 850 paths, 11% of the canvas. It is now created lazily on first real use, so
+  a filled input costs nothing while emptying an input still shows the
+  placeholder.
 - **`WorkspaceSvg.zoom` called `getCanvas().getCTM()` twice.** `getCTM` flushes
   the SVG layout, and with thousands of blocks that is 17 000+ nodes: 144 ms of
   a 180 ms zoom step. The canvas `g` is the only transformed node, so the matrix

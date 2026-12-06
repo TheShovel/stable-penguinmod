@@ -34,6 +34,7 @@
     "files": [
       "electron-main.js",
       "build/**/*",
+      "!build/**/*.map",
       "icon.png",
       "icon.ico",
       "package.json"

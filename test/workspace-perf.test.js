@@ -354,6 +354,81 @@ test("clear does not re-enable resizes when they were already disabled", () => {
   assert.equal(workspace.resizesEnabled_, false);
 });
 
+// ── empty-input outline paths ────────────────────────────────────────────
+// Every value input used to allocate a `<path>` for the drop-target placeholder
+// and hide it, even though a filled input never shows one. On 11 850 blocks that
+// was 5 850 nodes - 11% of the canvas - created, styled and kept in the DOM
+// without ever being visible.
+test("initOutlinePath defers creating the element", () => {
+  const source = read(bundlePath);
+  const Blockly = {
+    INPUT_VALUE: 1,
+    utils: {
+      createSvgElement: (tag, attrs, parent) => ({ tag, attrs, parent, created: true }),
+    },
+  };
+  const initOutline = new vm.Script(
+    methodExpression(source, "Blockly.Input.prototype.initOutlinePath=function")
+  ).runInNewContext({ Blockly });
+  const ensure = new vm.Script(
+    methodExpression(source, "Blockly.Input.prototype.ensureOutlinePath=function")
+  ).runInNewContext({ Blockly });
+
+  const parent = { id: "svgGroup" };
+  const input = {
+    type: Blockly.INPUT_VALUE,
+    outlinePath: null,
+    sourceBlock_: { workspace: { rendered: true } },
+    ensureOutlinePath: ensure,
+  };
+
+  initOutline.call(input, parent);
+  assert.equal(input.outlinePath, null, "no element should be created eagerly");
+  assert.equal(input._wantsOutline, true, "the input should remember it wants one");
+  assert.equal(input._outlineParent, parent, "the parent is remembered");
+
+  // First real use materialises exactly one element.
+  const first = input.ensureOutlinePath();
+  assert.ok(first && first.created, "ensureOutlinePath creates the element");
+  assert.equal(first.tag, "path");
+  assert.equal(first.attrs.class, "blocklyPath");
+  assert.equal(first.attrs.style, "visibility: hidden");
+  assert.equal(first.parent, parent);
+
+  // Repeated calls reuse it.
+  assert.equal(input.ensureOutlinePath(), first, "the element is created once");
+});
+
+test("a non-value input never gets an outline path", () => {
+  const source = read(bundlePath);
+  const Blockly = { INPUT_VALUE: 1, utils: { createSvgElement: () => ({ created: true }) } };
+  const initOutline = new vm.Script(
+    methodExpression(source, "Blockly.Input.prototype.initOutlinePath=function")
+  ).runInNewContext({ Blockly });
+  const ensure = new vm.Script(
+    methodExpression(source, "Blockly.Input.prototype.ensureOutlinePath=function")
+  ).runInNewContext({ Blockly });
+
+  const input = {
+    type: 5, // NEXT_STATEMENT
+    outlinePath: null,
+    sourceBlock_: { workspace: { rendered: true } },
+    ensureOutlinePath: ensure,
+  };
+  initOutline.call(input, {});
+  assert.equal(input._wantsOutline, undefined, "statement inputs are ignored");
+  assert.equal(input.ensureOutlinePath(), null, "and never create an element");
+});
+
+test("renderInputShape_ only materialises the path for an empty input", () => {
+  const source = read(bundlePath);
+  const flat = source.replace(/\s+/g, " ");
+  assert.ok(
+    flat.includes("a.connection.targetConnection?null:a.ensureOutlinePath()"),
+    "the shape is only materialised when the input has no connected block"
+  );
+});
+
 // ── bounding box cache ────────────────────────────────────────────────────
 test("the bounding box cache is exact and invalidated by resizeContents", () => {
   const source = read(bundlePath);

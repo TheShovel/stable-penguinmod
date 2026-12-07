@@ -464,6 +464,87 @@ async function toolboxRenders(session) {
 }
 
 /**
+ * Inserting a block must not displace the rest of the stack.
+ *
+ * The failure this guards is geometric, not visual: a reparented block can end up
+ * with an absolute transform on its group, so any "offset relative to parent"
+ * caching (or any hover-card logic that assumes relativity) double-counts the
+ * ancestor chain. The block then reports a position thousands of pixels away and
+ * the cull removes it, so the tail of the stack vanishes on drop.
+ *
+ * The assertion is on the coordinate invariant itself, which is what broke:
+ * after an insert, a block's getRelativeToSurfaceXY must equal the sum of the
+ * live translate transforms from the block's group up to the canvas. That is the
+ * definition of the value, so it holds for any correct implementation and fails
+ * immediately for a stale or double-counted one.
+ */
+async function cullAfterInsert(session) {
+  const { project } = stackProject({ stacks: 1, len: 10 });
+  await session.loadProject(JSON.stringify(project));
+  await new Promise((r) => setTimeout(r, 700));
+
+  // Splice a block into the middle of the stack, exactly as a drag-connect does.
+  const inserted = await session.eval(`(() => {
+    const ws = ScratchBlocks.getMainWorkspace();
+    const top = ws.getTopBlocks(false)[0];
+    if (!top) return { ok: false, error: "no stack" };
+    let mid = top;
+    for (let i = 0; i < 4; i++) mid = mid.getNextBlock();
+    if (!mid) return { ok: false, error: "no middle block" };
+    const parent = mid.getPreviousBlock();
+    if (!parent) return { ok: false, error: "no parent" };
+    const xml = ScratchBlocks.Xml.textToDom(
+      '<xml><block type="motion_turnright"><value name="DEGREE">' +
+        '<shadow type="math_number"><field name="NUM">15</field></shadow></value></block></xml>'
+    );
+    ScratchBlocks.Events.disable();
+    let fresh = null;
+    try {
+      fresh = ScratchBlocks.Xml.domToBlock(xml.firstChild, ws);
+      mid.previousConnection.disconnect();
+      parent.nextConnection.connect(fresh.previousConnection);
+      fresh.nextConnection.connect(mid.previousConnection);
+    } finally {
+      ScratchBlocks.Events.enable();
+    }
+    return { ok: true, freshId: fresh.id };
+  })()`);
+  if (!inserted.ok) return inserted;
+  await new Promise((r) => setTimeout(r, 400));
+
+  const check = await session.eval(`(() => {
+    const ws = ScratchBlocks.getMainWorkspace();
+    const parse = (el) => {
+      const t = el.getAttribute("transform") || "";
+      const m = /translate\\s*\\(\\s*([-\\d.e]+)[,\\s]+([-\\d.e]+)\\s*\\)/.exec(t);
+      return m ? { x: parseFloat(m[1]), y: parseFloat(m[2]) } : { x: 0, y: 0 };
+    };
+    // Sum the live transforms from the block's group up to the canvas.
+    const expected = (block) => {
+      let x = 0, y = 0, el = block.getSvgRoot();
+      while (el && el !== ws.getCanvas()) {
+        const t = parse(el);
+        x += t.x;
+        y += t.y;
+        el = el.parentNode;
+      }
+      return { x, y };
+    };
+    const bad = [];
+    for (const b of ws.getAllBlocks(false)) {
+      const got = b.getRelativeToSurfaceXY();
+      const want = expected(b);
+      if (Math.abs(got.x - want.x) > 0.5 || Math.abs(got.y - want.y) > 0.5) {
+        bad.push({ type: b.type, got: { x: Math.round(got.x), y: Math.round(got.y) }, want });
+      }
+    }
+    return { total: ws.getAllBlocks(false).length, bad: bad.slice(0, 6) };
+  })()`);
+
+  return { ok: true, total: check.total, bad: check.bad };
+}
+
+/**
  * The flyout's "Make a ..." buttons and the category label must render.
  *
  * Variables and My Blocks are the categories containing buttons, and they are the
@@ -890,6 +971,9 @@ async function runSuite(buildDir, label, outDir, only, verbose) {
       results.edit = await editUndoRedo(session);
       results.field = await editField(session);
     }
+    if (want("insert")) {
+      results.cullAfterInsert = await cullAfterInsert(session);
+    }
 
     // Screenshot for the record. Re-load a clean project first so the shot does
     // not depend on whatever the interaction tests left behind.
@@ -945,6 +1029,22 @@ async function main() {
       );
     } else {
       report("every toolbox block renders", false, current.toolbox.error);
+    }
+  }
+
+  if (current.cullAfterInsert) {
+    const ci = current.cullAfterInsert;
+    if (!ci.ok) {
+      report("inserting into a stack keeps block positions correct", false, ci.error);
+    } else {
+      report(
+        "inserting into a stack keeps block positions correct",
+        ci.bad.length === 0 && ci.total > 0,
+        ci.bad.length
+          ? `${ci.bad.length} block(s) report a wrong position: ` +
+            ci.bad.map((b) => `${b.type} got y=${b.got.y} expected y=${b.want.y}`).join("; ")
+          : `${ci.total} blocks agree with the DOM`
+      );
     }
   }
 

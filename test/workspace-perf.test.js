@@ -103,17 +103,80 @@ test("the patcher is idempotent", () => {
 });
 
 test("every anchor matches exactly once in an unpatched bundle", () => {
-  // Reconstruct an unpatched bundle by reversing the PATCHES list, then check
-  // that each anchor is unique in it.
+  // Reconstruct an unpatched bundle by unwinding the list in REVERSE: later
+  // patches anchor on the output of earlier ones (the bounding-box patch appends
+  // to the `_hwCache` tail, for example), so unwinding forwards would leave the
+  // earlier patch's output behind.
   const source = read(bundlePath);
   let pristine = source;
-  for (const patch of perf.ALL_PATCHES) {
+  for (const patch of [...perf.ALL_PATCHES].reverse()) {
     if (pristine.includes(patch.to)) pristine = pristine.replace(patch.to, patch.from);
   }
+
+  // An anchor only has to be unique at the moment it is applied, not in the
+  // pristine bundle: a later patch may rewrite an earlier patch's output (the pan
+  // patch replaces translate's body, which the zoom patch had edited), and a
+  // `chained` patch deliberately anchors on another patch's output. Replay the
+  // list forward and check each anchor exactly where it is actually applied.
+  let replay = pristine;
+  const problems = [];
   for (const patch of perf.ALL_PATCHES) {
-    const count = pristine.split(patch.from).length - 1;
-    assert.equal(count, 1, `${patch.name}: anchor appears ${count} times, expected 1`);
+    const count = replay.split(patch.from).length - 1;
+    if (count === 1) {
+      replay = replay.replace(patch.from, patch.to);
+      continue;
+    }
+    if (count === 0) {
+      // Legitimate only when the patch is applied by a different mechanism or
+      // declares that it depends on an earlier rewrite.
+      if (patch.chained || patch.marker) continue;
+      problems.push(`${patch.name}: anchor not found`);
+      continue;
+    }
+    problems.push(`${patch.name}: anchor appears ${count} times, expected 1`);
   }
+  assert.deepEqual(problems, []);
+});
+
+// ── insert must not displace the rest of the stack ────────────────────────
+// These guard the two things that broke when a block was dragged into the middle
+// of a stack: every block below it disappeared.
+//
+// Cause: a cached per-block "offset relative to parent" plus a
+// getRelativeToSurfaceXY that summed the parent chain. `setParent` appends the
+// child's group to the new parent and can leave an ABSOLUTE transform on it, so
+// the cached "local" offset was no longer local and got added to the ancestors a
+// second time. A block at y=588 reported y=1128 and was culled as off-screen.
+// The cache is gone; this test fails if it comes back without fixing setParent.
+test("setParent is allowed to rewrite a child's transform to an absolute one", () => {
+  const source = read(bundlePath);
+  // A cached parent-relative offset is only valid if the transform on a block's
+  // group is always relative to its parent group - which setParent breaks.
+  assert.equal(
+    source.includes("_localXY"),
+    false,
+    "getRelativeToSurfaceXY must read the DOM each call: setParent can leave an " +
+      "absolute transform on a reparented block, so a cached parent-relative " +
+      "offset double-counts the ancestor chain and blocks get culled while visible"
+  );
+});
+
+test("render propagation still reaches ancestors when a block changes size", () => {
+  const source = read(bundlePath);
+  // The conditional propagation must fall back to a real re-render when the
+  // block's own geometry changed - that is what keeps a parent's drawn path
+  // correct when a child grows.
+  assert.ok(
+    source.includes("this.height!==_pmH||this.width!==_pmW"),
+    "render must compare the block's own size before skipping ancestor re-render"
+  );
+  // ...and it must still invalidate the ancestor height caches on the cheap path,
+  // because a pure vertical insertion changes aggregate height without changing
+  // any ancestor's own size.
+  assert.ok(
+    source.includes("_pmQ._hwCache=null"),
+    "the short-circuit path must clear ancestor height caches"
+  );
 });
 
 // ── getHeightWidth memoisation ────────────────────────────────────────────
@@ -554,7 +617,9 @@ test("the cull does not hide flyout buttons and labels", () => {
     isFlyout: true,
   };
 
-  const fn = new vm.Script("(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()").runInNewContext({});
+  const fn = new vm.Script(
+    "(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()"
+  ).runInNewContext({});
   fn.call({}, { x: 0, y: 0 }, { workspace });
 
   assert.notEqual(
@@ -794,14 +859,20 @@ function extractFunction(source, name) {
 }
 
 /**
- * cullBlockContents calls tagBlockGroups, so both inlined functions are
- * returned together and evaluated in the same context.
+ * Returns the inlined cull helper. The block back-pointer is stamped at block
+ * creation (`initSvg`) rather than rebuilt by a per-frame walk, so there is no
+ * `tagBlockGroups` to inline any more - mocks are expected to set
+ * `group.__blocklyBlock` themselves.
  */
 function loadCullHelper() {
   const source = read(bundlePath);
-  const tag = extractFunction(source, "tagBlockGroups");
   const cull = extractFunction(source, "cullBlockContents");
-  return { tag, cull, source };
+  assert.equal(
+    source.includes("function tagBlockGroups("),
+    false,
+    "tagBlockGroups should not be inlined; tagging happens in initSvg"
+  );
+  return { tag: "", cull, source };
 }
 
 function makeElement(className, transform) {
@@ -810,6 +881,14 @@ function makeElement(className, transform) {
     style: { display: "" },
     children: [],
     attrs: { class: className || "", transform: transform || "" },
+    // The level-of-detail pass toggles a class on the canvas.
+    classList: {
+      add() {},
+      remove() {},
+      contains() {
+        return false;
+      },
+    },
     getAttribute(name) {
       return this.attrs[name] == null ? null : this.attrs[name];
     },

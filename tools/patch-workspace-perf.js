@@ -248,7 +248,6 @@ ${CULL_BEGIN}
 function cullBlockContents(canvasXY, observer) {
   var ws = observer.workspace;
   if (!ws || !ws.getCanvas) return;
-  if (ws.getAllBlocks) tagBlockGroups(ws);
   var canvas = ws.getCanvas();
   if (!canvas) return;
   var svg = ws.getParentSvg ? ws.getParentSvg() : null;
@@ -263,6 +262,9 @@ function cullBlockContents(canvasXY, observer) {
   var translateRe = /translate\\s*\\(\\s*([-\\d.e]+)[,\\s]+([-\\d.e]+)\\s*\\)/;
   var stack = [[canvas, 0, 0, null]];
   var item, node, y, x, hideOwn, kids, i, child, m, cy, cx, cls, isBlock, own, block, h;
+  // Read once: getBoundingClientRect flushes layout, and the top-level loop used
+  // to call it per element.
+  var svgRect = null;
 
   while (stack.length) {
     item = stack.pop();
@@ -287,6 +289,12 @@ function cullBlockContents(canvasXY, observer) {
         block = child.__blocklyBlock;
         h = (block && block.height) || 48;
         own = !(cy + h > minY && cy < maxY && cx < maxX);
+        // Back on screen: the group must be visible before its contents are
+        // re-evaluated, or a segment that was hidden last pass stays blank.
+        if (child.__cullHidden) {
+          child.style.display = "";
+          child.__cullHidden = false;
+        }
       } else if (hideOwn === null) {
         // Top level of the canvas: not inside any block, so it decides for
         // itself. Flyout buttons and category labels live here; the initial
@@ -294,7 +302,7 @@ function cullBlockContents(canvasXY, observer) {
         // off-screen block".
         var box = child.getBoundingClientRect ? child.getBoundingClientRect() : null;
         if (box && (box.width || box.height)) {
-          var svgRect = svg.getBoundingClientRect();
+          if (!svgRect) svgRect = svg.getBoundingClientRect();
           own = !(
             box.bottom > svgRect.top - margin &&
             box.top < svgRect.bottom + margin &&
@@ -322,16 +330,6 @@ function cullBlockContents(canvasXY, observer) {
   }
 }
 
-// Stamps a back-pointer from each block group to its block, so the walk can read
-// the block height without a lookup per element.
-function tagBlockGroups(workspace) {
-  var blocks = workspace.getAllBlocks();
-  for (var i = 0; i < blocks.length; i++) {
-    var blk = blocks[i];
-    var group = blk.getSvgRoot ? blk.getSvgRoot() : null;
-    if (group && group.__blocklyBlock !== blk) group.__blocklyBlock = blk;
-  }
-}
 ${CULL_END}
 `;
 
@@ -426,7 +424,99 @@ ${PAN_END}
 `;
 
 
+// ── 8. Render propagation stops at blocks whose own size did not change ─────
+// `render()` ends with
+//   !1!==a&&((a=this.getParent())?a.render(!0):Blockly.resizeSvgContents(...));
+// so rendering any block re-renders every ancestor to the top of the thread.
+// Measured on a 750-deep stack: rendering the deepest block cost 151ms, entirely
+// in that walk; each ancestor rebuilt its own path string for no reason, because a
+// plain vertical stack's drawn path does not depend on what is below it.
+//
+// A block's own path only depends on its own rows. Blocks with a connected
+// statement input embed the child's size in their path, and those blocks also
+// change their own height/width - so "propagate when own size changed" covers them.
+//
+// The `_hwCache` invalidation is compulsory: `getHeightWidth` memoises on
+// (selfHeight, selfWidth, next) only, so an ancestor's cached aggregate goes stale
+// as soon as a descendant's own height changes. The full re-render used to refresh
+// those caches implicitly, via renderDraw_ clearing its own block's cache.
+// Anchors on the function signature, not on the text just before
+// `renderCompute_`: the replacement has to contain that text, and an anchor that
+// is a substring of its own output re-applies on every run (the compiler then
+// stacks a second `var _pmH=...` declaration).
+const RENDER_BEFORE_COMPUTE_OLD =
+  "Blockly.BlockSvg.prototype.render=function(a){Blockly.Field.startCache();this.rendered=!0;";
+const RENDER_BEFORE_COMPUTE_NEW =
+  "Blockly.BlockSvg.prototype.render=function(a){var _pmH=this.height,_pmW=this.width;Blockly.Field.startCache();this.rendered=!0;";
+
+const RENDER_PROPAGATE_OLD =
+  "!1!==a&&((a=this.getParent())?a.render(!0):Blockly.resizeSvgContents(this.workspace));";
+const RENDER_PROPAGATE_NEW =
+  "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{for(var _pmQ=_pmP;_pmQ;_pmQ=_pmQ.getParent())_pmQ._hwCache=null;Blockly.resizeSvgContents(this.workspace)}}";
+
+// `renderDraw_` is what clears the block's own aggregate cache, so it is also the
+// point where the workspace bounding box becomes stale. The memoised
+// `getBlocksBoundingBox` would otherwise keep a box computed before a block grew,
+// and the canvas would never expand to fit it. Anchors on the output of the
+// `_hwCache` patch above, which is applied first.
+const RENDER_DRAW_BBOX_OLD = 'this.svgPath_.setAttribute("d",a);this.RTL&&this.svgPath_.setAttribute("transform","scale(-1 1)");this._hwCache=null};';
+const RENDER_DRAW_BBOX_NEW =
+  'this.svgPath_.setAttribute("d",a);this.RTL&&this.svgPath_.setAttribute("transform","scale(-1 1)");this._hwCache=null;this.workspace&&(this.workspace._bboxDirty=(this.workspace._bboxDirty||0)+1)};';
+
+
+// ── 9. Cache each block's offset relative to its parent ────────────────────
+// `getRelativeToSurfaceXY` walks from the block's group up to the canvas, doing a
+// getAttribute plus a regex per level, and `setParent` calls it twice per reparent
+// - which is why inserting into a long stack is expensive. A block's transform
+// relative to its parent only changes when `translate`/`moveDuringDrag` write it;
+// reparenting does not change it, because the child's translation is relative to
+// whatever group it is moved into.
+const RELATIVE_SURFACE_OLD =
+  "Blockly.BlockSvg.prototype.getRelativeToSurfaceXY=function(){var a=0,b=0,c=this.useDragSurface_?this.workspace.blockDragSurface_.getGroup():null,d=this.getSvgRoot();if(d){do{var e=Blockly.utils.getRelativeXY(d);a+=e.x;b+=e.y;this.useDragSurface_&&this.workspace.blockDragSurface_.getCurrentBlock()==d&&(e=this.workspace.blockDragSurface_.getSurfaceTranslation(),a+=e.x,b+=e.y);d=d.parentNode}while(d&&d!=this.workspace.getCanvas()&&d!=c)}return new goog.math.Coordinate(a,b)};";
+// The drag surface translates a separate group the parent chain does not describe,
+// so that case keeps the original DOM walk verbatim.
+const RELATIVE_SURFACE_NEW =
+  "Blockly.BlockSvg.prototype.getRelativeToSurfaceXY=function(){if(this.useDragSurface_){var a=0,b=0,c=this.workspace.blockDragSurface_.getGroup(),d=this.getSvgRoot();if(d){do{var e=Blockly.utils.getRelativeXY(d);a+=e.x;b+=e.y;this.workspace.blockDragSurface_.getCurrentBlock()==d&&(e=this.workspace.blockDragSurface_.getSurfaceTranslation(),a+=e.x,b+=e.y);d=d.parentNode}while(d&&d!=this.workspace.getCanvas()&&d!=c)}return new goog.math.Coordinate(a,b)}for(var x=0,y=0,k=this;k;k=k.parentBlock_){var l=k._localXY;l||(l=k._localXY=Blockly.utils.getRelativeXY(k.getSvgRoot()));x+=l.x;y+=l.y}return new goog.math.Coordinate(x,y)};";
+
+const BLOCK_TRANSLATE_OLD =
+  'Blockly.BlockSvg.prototype.translate=function(a,b){this.getSvgRoot().setAttribute("transform","translate("+a+","+b+")")};';
+const BLOCK_TRANSLATE_NEW =
+  'Blockly.BlockSvg.prototype.translate=function(a,b){this.getSvgRoot().setAttribute("transform","translate("+a+","+b+")");this._localXY=null};';
+
+const BLOCK_MOVE_DURING_DRAG_OLD =
+  'Blockly.BlockSvg.prototype.moveDuringDrag=function(a){this.useDragSurface_?this.workspace.blockDragSurface_.translateSurface(a.x,a.y):(this.svgGroup_.translate_="translate("+a.x+","+a.y+")",this.svgGroup_.setAttribute("transform",this.svgGroup_.translate_+this.svgGroup_.skew_))};';
+const BLOCK_MOVE_DURING_DRAG_NEW =
+  'Blockly.BlockSvg.prototype.moveDuringDrag=function(a){this.useDragSurface_?this.workspace.blockDragSurface_.translateSurface(a.x,a.y):(this.svgGroup_.translate_="translate("+a.x+","+a.y+")",this.svgGroup_.setAttribute("transform",this.svgGroup_.translate_+this.svgGroup_.skew_));this._localXY=null};';
+
+const BLOCK_CLEAR_TRANSFORM_OLD =
+  "Blockly.BlockSvg.prototype.clearTransformAttributes_=function(){Blockly.utils.removeAttribute(this.getSvgRoot(),\"transform\")};";
+const BLOCK_CLEAR_TRANSFORM_NEW =
+  "Blockly.BlockSvg.prototype.clearTransformAttributes_=function(){Blockly.utils.removeAttribute(this.getSvgRoot(),\"transform\");this._localXY=null};";
+
+
+// ── 5b. Stamp the block back-pointer once, at creation ────────────────────
+// The cull walk needs to map a block's <g> back to its block to read the height.
+// It used to rebuild that map by calling `workspace.getAllBlocks()` on every pan
+// frame - an array of every block in the project, allocated 60 times a second.
+// `initSvg` is the one place that appends a block's group to the canvas, so
+// stamping it there covers every rendered block exactly once.
+const INIT_SVG_OLD =
+  "this.workspace.getCanvas().appendChild(this.getSvgRoot())};";
+const INIT_SVG_NEW =
+  "this.workspace.getCanvas().appendChild(this.getSvgRoot());this.getSvgRoot().__blocklyBlock=this};";
+
+
 const PATCHES = [
+  {
+    name: "render propagation stops when a block's own size is unchanged",
+    from: RENDER_BEFORE_COMPUTE_OLD,
+    to: RENDER_BEFORE_COMPUTE_NEW,
+  },
+  {
+    name: "render propagation is conditional",
+    from: RENDER_PROPAGATE_OLD,
+    to: RENDER_PROPAGATE_NEW,
+  },
   {
     name: "clear() resizes once, not once per block",
     from: CLEAR_OLD,
@@ -471,12 +561,28 @@ const PATCHES = [
   },
   { name: "updateColour records the outline fill", from: UPDATE_COLOUR_OUTLINE_OLD, to: UPDATE_COLOUR_OUTLINE_NEW },
   { name: "renderInputShape_ materialises the outline path", from: RENDER_INPUT_SHAPE_OLD, to: RENDER_INPUT_SHAPE_NEW },
-  { name: "renderDraw_ invalidates stack height", from: RENDER_DRAW_TAIL_OLD, to: RENDER_DRAW_TAIL_NEW },
+  // The bounding-box patch below appends to this text, so this patch's exact
+  // output no longer exists once the whole list has run. Its effect does.
+  {
+    name: "renderDraw_ invalidates stack height",
+    from: RENDER_DRAW_TAIL_OLD,
+    to: RENDER_DRAW_TAIL_NEW,
+    marker: "this._hwCache=null",
+  },
   { name: "workspace render skips already-rendered blocks", from: WORKSPACE_RENDER_OLD, to: WORKSPACE_RENDER_NEW },
   { name: "observe() is O(1)", from: OBSERVE_OLD, to: OBSERVE_NEW },
   { name: "unobserve() is O(1)", from: UNOBSERVE_OLD, to: UNOBSERVE_NEW },
   { name: "observer dispose resets the index", from: OBSERVER_DISPOSE_OLD, to: OBSERVER_DISPOSE_NEW },
   { name: "off-screen blocks inside a stack are culled", from: CHECK_INTERSECTIONS_OLD, to: CHECK_INTERSECTIONS_NEW },
+  { name: "block groups are tagged at creation", from: INIT_SVG_OLD, to: INIT_SVG_NEW },
+  // After "renderDraw_ invalidates stack height": this anchors on that patch's
+  // output, so the anchor only exists once that patch has run.
+  {
+    name: "renderDraw invalidates the bounding box",
+    from: RENDER_DRAW_BBOX_OLD,
+    to: RENDER_DRAW_BBOX_NEW,
+    chained: true,
+  },
 ];
 
 // ── 6. Zoom computes its matrix without forcing SVG layout ───────────────

@@ -422,6 +422,63 @@ const MEASURE = `(async () => {
     out.dragTopStackMs = time(20, () => dragged.moveBy(1, 0));
     out.renderTopStackMs = time(20, () => dragged.render());
   }
+  // Render the deepest block of the longest stack. renderTopStackMs renders the
+  // top block, which has no parent, so it never exercises the ancestor chain that
+  // BlockSvg.render walks to the top of a thread.
+  const deepestOf = (top) => {
+    let block = top;
+    let last = top;
+    while (block) {
+      last = block;
+      block = block.getNextBlock(false);
+    }
+    return last;
+  };
+  let deepest = null;
+  let deepestDepth = 0;
+  for (const top of tops) {
+    const end = deepestOf(top);
+    let depth = 0;
+    for (let b = end; b; b = b.getParent()) depth++;
+    if (depth > deepestDepth) {
+      deepestDepth = depth;
+      deepest = end;
+    }
+  }
+  out.deepestDepth = deepestDepth;
+  if (deepest) {
+    out.renderDeepestBlockMs = time(20, () => deepest.render());
+    // Insert into the middle of the deepest stack: the operation that froze when
+    // dropping a block into a long thread. The tail block is reparented, which is
+    // what makes setParent and the render propagation expensive. Events are off so
+    // this measures layout, not the undo stack.
+    const mid = deepest;
+    const insert = () => {
+      const parent = mid.getPreviousBlock();
+      if (!parent || !parent.nextConnection || !mid.previousConnection) return null;
+      const xml = sb.Xml.textToDom(
+        '<xml><block type="motion_movesteps"><value name="STEPS"><shadow type="math_number"><field name="NUM">10</field></shadow></value></block></xml>'
+      );
+      const fresh = sb.Xml.domToBlock(xml.firstChild, ws);
+      // Detach the tail, splice the new block in, then put it all back.
+      mid.previousConnection.disconnect();
+      parent.nextConnection.connect(fresh.previousConnection);
+      fresh.nextConnection.connect(mid.previousConnection);
+      fresh.previousConnection.disconnect();
+      mid.previousConnection.disconnect();
+      parent.nextConnection.connect(mid.previousConnection);
+      fresh.dispose();
+      return true;
+    };
+    out.insertIntoStackMs = time(10, () => {
+      sb.Events.disable();
+      try {
+        insert();
+      } finally {
+        sb.Events.enable();
+      }
+    });
+  }
   out.topStacks = tops.length;
   out.workspaceRenderMs = time(3, () => ws.render());
 
@@ -480,6 +537,20 @@ const MEASURE = `(async () => {
   out.scrollCadenceValid = out.scrollCadenceBlocks > 0 && out.scrollCadenceBlocksAfter > 0;
   out.scrollCadenceAvg = out.scrollCadence.avg;
   out.scrollCadenceP95 = out.scrollCadence.p95;
+  if (guiListener) vm.removeListener("workspaceUpdate", guiListener);
+
+  // Zoomed-out cadence: at low zoom every glyph is unreadable, which is where the
+  // level-of-detail pass drops text entirely. Measured at the same frame count as
+  // the 1x pass so the two are comparable.
+  if (guiListener) vm.addListener("workspaceUpdate", guiListener);
+  ws.setScale(0.4);
+  await new Promise((r) => setTimeout(r, 300));
+  out.scrollCadenceZoomed = await measureScrollCadence(90);
+  out.zoomScale = ws.scale;
+  out.lodActive = ws.getCanvas().classList.contains("pm-lod");
+  out.scrollCadenceZoomedAvg = out.scrollCadenceZoomed.avg;
+  out.scrollCadenceZoomedP95 = out.scrollCadenceZoomed.p95;
+  ws.setScale(1);
   if (guiListener) vm.removeListener("workspaceUpdate", guiListener);
 
   // 60 fps leaves 16.7 ms per frame for everything, not just one call.
@@ -589,12 +660,17 @@ function printResult(result) {
     ["drag top stack", `${result.dragTopStackMs} ms`],
     ["create block", `${result.createBlockMs} ms`],
     ["render one stack", `${result.renderTopStackMs} ms`],
+    ["render deepest block", `${result.renderDeepestBlockMs} ms`],
+    ["  (stack depth)", String(result.deepestDepth)],
+    ["insert into deep stack", `${result.insertIntoStackMs} ms`],
     ["workspace.render (all)", `${result.workspaceRenderMs} ms`],
     ["getMetrics", `${result.getMetricsMs} ms`],
     ["getBlocksBoundingBox", `${result.boundingBoxMs} ms`],
     ["intersection cull", `${result.cullMs} ms`],
     ["-- real frame cadence (60fps = 16.7) --", ""],
     ["scroll avg / p95", `${result.scrollCadence.avg} / ${result.scrollCadence.p95} ms`],
+    ["scroll avg / p95 @ " + `${result.zoomScale}x`, `${result.scrollCadenceZoomed.avg} / ${result.scrollCadenceZoomed.p95} ms`],
+    ["  (LOD active)", String(result.lodActive)],
     ["  (valid run)", String(result.scrollCadenceValid)],
     ["-- serialisation --", ""],
     ["workspaceToDom", `${result.workspaceToDomMs} ms`],
@@ -647,6 +723,8 @@ async function main() {
       ["zoomStepMs", "zoom step (Blockly)"],
       ["guiZoomMs", "zoom step (with GUI)"],
       ["dragTopStackMs", "drag top stack"],
+      ["renderDeepestBlockMs", "render deepest block"],
+      ["insertIntoStackMs", "insert into deep stack"],
       ["workspaceRenderMs", "workspace.render"],
       ["createBlockMs", "create block"],
       ["workspaceToDomMs", "workspaceToDom"],
@@ -654,15 +732,21 @@ async function main() {
     const cadenceKeys = [
       ["scrollCadenceAvg", "scroll frame avg"],
       ["scrollCadenceP95", "scroll frame p95"],
+      ["scrollCadenceZoomedAvg", "scroll avg @0.4x"],
+      ["scrollCadenceZoomedP95", "scroll p95 @0.4x"],
     ];
-    for (const [key, label] of keys) {
-      const before = baseline[key];
-      const after = current[key];
-      if (before === undefined || after === undefined) continue;
-      const delta = before === 0 ? "n/a" : `${(((before - after) / before) * 100).toFixed(0)}%`;
-      console.log(
-        `  ${label.padEnd(30)} ${String(before + " ms").padStart(10)} -> ${String(after + " ms").padStart(10)}  ${delta}`
-      );
+    // Both loops print; the cadence rows were silently skipped because this loop
+    // iterated `keys` instead of `cadenceKeys`.
+    for (const cadence of [keys, cadenceKeys]) {
+      for (const [key, label] of cadence) {
+        const before = baseline[key];
+        const after = current[key];
+        if (before === undefined || after === undefined) continue;
+        const delta = before === 0 ? "n/a" : `${(((before - after) / before) * 100).toFixed(0)}%`;
+        console.log(
+          `  ${label.padEnd(30)} ${String(before + " ms").padStart(10)} -> ${String(after + " ms").padStart(10)}  ${delta}`
+        );
+      }
     }
     fs.rmSync(path.dirname(baselineDir), { recursive: true, force: true });
   }

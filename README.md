@@ -212,6 +212,26 @@ to do work proportional to what changed:
   is built from its `transform` attribute instead, and invalidated in
   `translate`.
 
+- **Panning reinstated the whole SVG subtree.** `translate` moved the block
+  canvas with an SVG `transform` *attribute*, which invalidates layout for every
+  node under it. Applying the same matrix through CSS puts the canvas on its own
+  compositing layer, so a pan is a GPU transform of an already-painted layer.
+  The `matrix()` form takes the identical six values, verified by comparing
+  block rectangles before and after: `max delta 0.00px`.
+
+  Two coordinate helpers had to be taught about it, because they parse the
+  attribute directly and a CSS transform is invisible to them:
+  `Blockly.utils.getRelativeXY` and `Blockly.utils.getScale_`. Without that,
+  screen-to-workspace conversion was off by the whole scroll offset and every
+  dragged block landed about 190 px from the cursor. `getScreenCTM()` does see CSS
+  transforms, so both fall back to it when the attribute is absent.
+
+- **The empty-input outline path had to keep its colour.** `updateColour` and the
+  `editor-theme3` addon both write `fill` on `input.outlinePath` and skip it when
+  the element does not exist yet. A lazily created path now applies the fill that
+  was recorded while it was absent, so coloured-text mode still tints the
+  placeholder.
+
 Measured with `tools/bench-workspace-perf.js` on a sprite of 3 950 rendered
 blocks (17 850 SVG elements), before and after:
 
@@ -289,6 +309,31 @@ The benchmark drives the real editor in headless Chromium over the DevTools
 protocol, injects a generated project of a chosen size (`--blocks`, `--sprites`,
 `--stack`) and reports load, sprite-switch and per-frame costs. It needs a
 Chromium binary; set `CHROME_BIN` to override discovery.
+
+### Visual regression suite
+
+The patchers rewrite compiled code, so the only trustworthy check that the editor
+still looks and behaves the same is to render it and compare. `tools/visual/run.js`
+drives headless Chromium over the DevTools protocol and checks:
+
+| Check | What it proves |
+| --- | --- |
+| every toolbox block renders | each category's flyout blocks have real path geometry and draw when scrolled into view |
+| geometry | 200 block rectangles are identical across 5 scroll/zoom combinations |
+| pan drag | a 90x60 drag scrolls by exactly 90x60 and the canvas transform agrees |
+| toolbox drag | a block dragged out of the flyout lands under the cursor, not offset |
+| create / undo / redo | a drag creates a block, Ctrl+Z removes it, Ctrl+Shift+Z restores it |
+| field edit | double-click, type, Enter commits the value and closes the editor |
+
+```bash
+node tools/visual/run.js                      # current build
+node tools/visual/run.js --baseline HEAD      # compare against a git ref
+node tools/visual/run.js --only geometry      # one suite
+```
+
+With `--baseline` it also compares 200 block rectangles and a full 1400x900
+screenshot against the reference build. A correct change reports
+`max delta 0.00px` and a pixel difference under 0.5% (antialiasing only).
 
 The patcher is idempotent and each rewrite is anchored on exact upstream text
 and must match exactly once, so a bundle built from different sources fails

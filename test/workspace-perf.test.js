@@ -81,9 +81,16 @@ function methodExpression(source, startProbe) {
 // ── Patch presence ────────────────────────────────────────────────────────
 test("every patch is applied to the shipped Blockly bundle", () => {
   const source = read(bundlePath);
+  // Patches are applied in order and later ones may rewrite text an earlier one
+  // produced. The pan-compositing patch replaces the body of `translate`, which
+  // the zoom patch had already edited, so the zoom patch's exact output string no
+  // longer exists - its *effect* does (the cached-CTM invalidation is still
+  // there). Each patch therefore carries an optional `marker` that identifies
+  // its effect after later patches have run.
   const missing = [];
   for (const patch of perf.ALL_PATCHES) {
-    if (!source.includes(patch.to)) missing.push(patch.name);
+    const needle = patch.marker || patch.to;
+    if (!source.includes(needle)) missing.push(patch.name);
   }
   assert.deepEqual(missing, [], "these patches are not present in build/js/sb.js");
 });
@@ -426,6 +433,75 @@ test("renderInputShape_ only materialises the path for an empty input", () => {
   assert.ok(
     flat.includes("a.connection.targetConnection?null:a.ensureOutlinePath()"),
     "the shape is only materialised when the input has no connected block"
+  );
+});
+
+// The outline path is also written by BlockSvg.updateColour and by the
+// editor-theme3 addon, which both skip a path that does not exist yet. A path
+// created later must therefore carry the fill that was applied while it was
+// absent, or coloured-text mode renders the placeholder uncoloured.
+test("a lazily created outline path keeps the fill updateColour applied", () => {
+  const source = read(bundlePath);
+  const context = {
+    Blockly: {
+      INPUT_VALUE: 1,
+      utils: {
+        createSvgElement: (tag, attrs, parent) => ({
+          tag,
+          attrs,
+          parent,
+          applied: {},
+          setAttribute(name, value) {
+            this.applied[name] = value;
+          },
+        }),
+      },
+    },
+  };
+  const initOutline = new vm.Script(
+    methodExpression(source, "Blockly.Input.prototype.initOutlinePath=function")
+  ).runInNewContext(context);
+  const ensure = new vm.Script(
+    methodExpression(source, "Blockly.Input.prototype.ensureOutlinePath=function")
+  ).runInNewContext(context);
+
+  const parent = { id: "group" };
+  const input = {
+    type: context.Blockly.INPUT_VALUE,
+    outlinePath: null,
+    sourceBlock_: { workspace: { rendered: true }, getColourTertiary: () => "#3373CC" },
+    ensureOutlinePath: ensure,
+  };
+
+  initOutline.call(input, parent);
+  // updateColour ran while the element did not exist; it records the fill.
+  input._outlineFill = "#123456";
+
+  const path = input.ensureOutlinePath();
+  assert.ok(path, "the element is created on demand");
+  assert.equal(
+    path.applied.fill,
+    "#123456",
+    "the recorded fill is applied, not the block colour"
+  );
+
+  // Without a recorded fill it falls back to the block's tertiary colour.
+  const other = {
+    type: context.Blockly.INPUT_VALUE,
+    outlinePath: null,
+    sourceBlock_: { workspace: { rendered: true }, getColourTertiary: () => "#3373CC" },
+    ensureOutlinePath: ensure,
+  };
+  initOutline.call(other, parent);
+  assert.equal(other.ensureOutlinePath().applied.fill, "#3373CC");
+});
+
+test("updateColour records the fill for a path that does not exist yet", () => {
+  const source = read(bundlePath);
+  const flat = source.replace(/\s+/g, " ");
+  assert.ok(
+    flat.includes("a._wantsOutline&&(a._outlineFill=this.getColourTertiary())"),
+    "updateColour must remember the colour for a lazily created path"
   );
 });
 

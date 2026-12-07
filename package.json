@@ -19,7 +19,8 @@
     "bench:workspace-perf": "node tools/bench-workspace-perf.js",
     "patch:fast-start": "node tools/patch-fast-start.js",
     "strip:packaged": "node tools/strip-packaged.js",
-    "strip:asset-manager": "node tools/strip-asset-manager.js"
+    "strip:asset-manager": "node tools/strip-asset-manager.js",
+    "visual:test": "node tools/visual/run.js"
   },
   "devDependencies": {
     "electron": "^33.4.11",

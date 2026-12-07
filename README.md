@@ -275,11 +275,27 @@ A parent's `nextConnection` also has type `NEXT_STATEMENT`, so "type is
 again (214 ms). The connection is compared against the parent's next connection to
 tell a substack from a plain link.
 
+A third case is reparenting. `renderMoveConnections_` is what tightens a newly
+connected child into its parent (`nextConnection.tighten_()`), and a block dragged
+in from the flyout is already rendered and already has a size - so its own render
+reports "no change", the short-circuit skipped the parent, and the block kept the
+position it was dropped at. Because it was still registered as a child, the
+parent's path then grew to cover the gap. Measured: a 101px block dropped under a
+stack at x=365 sat at x=448, and every ancestor path inflated to 184px; the whole
+tail of a long thread could disappear because the cull then computed positions from
+those inflated paths. `setParent` now flags the block, and its next render
+re-renders the parent once.
+
 | Operation | Before | After | Result |
 | --- | --- | --- | --- |
 | Render the deepest block of a 750-deep stack | 185.7 ms | 0.69 ms | 99% |
-| Insert into the middle of that stack | 920.3 ms | 8.8 ms | 99% |
+| Insert into the middle of that stack | 920.3 ms | 13.2 ms | 99% |
 | Scroll frame average, 3 000 blocks | 46.2 ms | 39.6 ms | 14% |
+
+`tools/visual/run.js --only placement` drops a block onto every kind of connection
+(next, previous, substack, empty workspace) with real pointer events and requires
+one shared left edge, unchanged widths, no vertical overlap and nothing hidden.
+Reverting the reparent flag makes five of its seven cases fail.
 
 ### Things measured and reverted
 
@@ -289,7 +305,12 @@ Kept honest by measuring rather than assuming:
   scroll frame at 0.4x - no benefit, so it was removed rather than kept.
 - **Short-circuiting whole off-screen stack segments in the cull** made the zoom
   step regress from 2.2 ms to 123 ms, because it called `getHeightWidth()` per
-  block inside the walk.
+  block inside the walk. Retried after the memo was fixed: it cost more to
+  recognise a segment per block than it saved (49 ms -> 53 ms per cull call on a
+  6 040-block workspace), so the plain walk stayed.
+- **The cull walk itself is not a regression** from this work: at 6 040 blocks it
+  costs 45 ms per call against the pre-session build's 50 ms, and the flyout
+  scrolls at 16.5 ms per frame on both.
 - **Caching each block's offset relative to its parent**: `setParent` can leave an
   absolute transform on a reparented block, so the cached "local" offset was no
   longer local and got counted twice. Blocks at y 588 reported y 1128 and were

@@ -633,6 +633,204 @@ async function substackInsert(session) {
 }
 
 /**
+ * Placement matrix: every way a block can be dropped must land cleanly.
+ *
+ * The failure this guards is a placement that looks fine in isolation but
+ * corrupts the stack: a freshly connected child that its parent never tightens
+ * into place keeps the position it was dropped at, and because it is registered as
+ * a child the parent's path then grows to cover the gap. Measured before the fix:
+ * a 101px block dropped under a stack at x=365 sat at x=448 and every ancestor path
+ * inflated to 184px.
+ *
+ * Each case drops a block onto a real connection with real pointer events, then
+ * checks the invariants any correct placement satisfies:
+ *   - every block in the affected stack shares one left edge
+ *   - no block's width changed from before the drop
+ *   - consecutive blocks do not overlap vertically
+ *   - nothing on screen is hidden
+ * and that the block actually joined the workspace.
+ */
+function placementFixture() {
+  const t = { isStage: false, name: "Sprite1", variables: {}, lists: {}, broadcasts: {},
+    blocks: {}, comments: {}, currentCostume: 0,
+    costumes: [{ name: "c", dataFormat: "svg", assetId: "cd21514d0531fdffb22204e0ec5ed84a",
+      md5ext: "cd21514d0531fdffb22204e0ec5ed84a.svg", rotationCenterX: 48, rotationCenterY: 48 }],
+    sounds: [], volume: 100, layerOrder: 1, visible: true, x: 0, y: 0, size: 100, direction: 90,
+    draggable: false, rotationStyle: "all around" };
+  const mv = () => [1, [4, "10"]];
+  const add = (opcode, next, parent, inputs, extra) =>
+    Object.assign({ opcode, next, parent, inputs: inputs || {}, fields: {}, shadow: false, topLevel: false },
+      extra || {});
+  t.blocks["hA"] = add("event_whenflagclicked", "a1", null, {}, { topLevel: true, x: 80, y: 80 });
+  t.blocks["a1"] = add("motion_movesteps", "a2", "hA", { STEPS: mv() });
+  t.blocks["a2"] = add("motion_movesteps", null, "a1", { STEPS: mv() });
+  t.blocks["hB"] = add("event_whenflagclicked", "b1", null, {}, { topLevel: true, x: 510, y: 80 });
+  t.blocks["b1"] = add("motion_movesteps", null, "hB", { STEPS: mv() });
+  t.blocks["hC"] = add("event_whenflagclicked", "rep", null, {}, { topLevel: true, x: 80, y: 540 });
+  t.blocks["rep"] = add("control_repeat", "cAfter", "hC",
+    { TIMES: [1, [6, "10"]], SUBSTACK: [2, null] });
+  t.blocks["cAfter"] = add("motion_movesteps", null, "rep", { STEPS: mv() });
+  t.blocks["hD"] = add("event_whenflagclicked", "rep2", null, {}, { topLevel: true, x: 510, y: 540 });
+  t.blocks["rep2"] = add("control_repeat", null, "hD",
+    { TIMES: [1, [6, "10"]], SUBSTACK: [2, "d0"] });
+  t.blocks["d0"] = add("motion_movesteps", "d1", "rep2", { STEPS: mv() });
+  t.blocks["d1"] = add("motion_movesteps", null, "d0", { STEPS: mv() });
+  return { targets: [
+      { isStage: true, name: "Stage", variables: {}, lists: {}, broadcasts: {}, blocks: {}, comments: {},
+        currentCostume: 0,
+        costumes: [{ name: "b", dataFormat: "svg", assetId: "cd21514d0531fdffb22204e0ec5ed84a",
+          md5ext: "cd21514d0531fdffb22204e0ec5ed84a.svg", rotationCenterX: 240, rotationCenterY: 180 }],
+        sounds: [], volume: 100, layerOrder: 0, tempo: 60, videoTransparency: 50, videoState: "on",
+        textToSpeechLanguage: null },
+      t ],
+    monitors: [], extensions: [], meta: { semver: "3.0.0", vm: "0.2.0" } };
+}
+
+async function placementMatrix(session) {
+  const cases = [
+    { name: "below the last block", cat: "Motion", type: "motion_movesteps", anchor: "a2", where: "next", near: "a2" },
+    { name: "above a block mid-stack", cat: "Motion", type: "motion_movesteps", anchor: "a2", where: "prev", near: "a1" },
+    { name: "spliced between two blocks", cat: "Motion", type: "motion_movesteps", anchor: "a2", where: "prev", near: "a2" },
+    { name: "inside an empty substack", cat: "Motion", type: "motion_movesteps", anchor: "rep", where: "SUBSTACK", near: "rep" },
+    { name: "inside a filled substack", cat: "Motion", type: "motion_movesteps", anchor: "rep2", where: "prev", near: "d1" },
+    { name: "below a C-block", cat: "Motion", type: "motion_movesteps", anchor: "rep", where: "next", near: "cAfter" },
+    { name: "onto empty workspace", cat: "Motion", type: "motion_movesteps", anchor: "a2", where: "empty", near: null }
+  ];
+
+  const results = [];
+  for (const c of cases) {
+    await session.eval(`(function () {
+      var ws = ScratchBlocks.getMainWorkspace();
+      ws.setScale(1); ws.scrollX = 0; ws.scrollY = 0; ws.translate(0, 0);
+      return true;
+    })()`);
+    await session.loadProject(JSON.stringify(placementFixture()));
+    await new Promise((r) => setTimeout(r, 900));
+
+    const picked = await session.eval(`(function () {
+      var WS = ScratchBlocks.getMainWorkspace();
+      var labels = document.querySelectorAll(".scratchCategoryMenuItemLabel");
+      for (var i = 0; i < labels.length; i++) {
+        if (new RegExp("^" + ${JSON.stringify(c.cat)} + "$", "i").test((labels[i].textContent || "").trim())) {
+          var row = labels[i].closest(".scratchCategoryMenuItem") || labels[i].parentNode || labels[i];
+          var rb = row.getBoundingClientRect();
+          var o = { bubbles: true, cancelable: true, view: window,
+            clientX: Math.round(rb.left + rb.width / 2), clientY: Math.round(rb.top + rb.height / 2), button: 0 };
+          row.dispatchEvent(new MouseEvent("mousedown", o));
+          row.dispatchEvent(new MouseEvent("mouseup", o));
+          row.dispatchEvent(new MouseEvent("click", o));
+          break;
+        }
+      }
+      var fws = WS.getFlyout().getWorkspace();
+      var all = fws.getAllBlocks(false).filter(function (b) { return !b.isShadow() && b.rendered; });
+      var b = all.find(function (x) { return x.type === ${JSON.stringify(c.type)}; }) || all[0];
+      if (!b) return null;
+      var r = b.getSvgRoot().getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      var from = { x: Math.round(r.left + 16), y: Math.round(r.top + 12) };
+
+      if (${JSON.stringify(c.where)} === "empty") {
+        var inj = WS.getInjectionDiv().getBoundingClientRect();
+        return { from: from, to: { x: Math.round(inj.left + inj.width * 0.72),
+                                   y: Math.round(inj.top + inj.height * 0.74) } };
+      }
+      var tgt = WS.getBlockById(${JSON.stringify(c.near)});
+      if (!tgt) return null;
+      var conn = ${JSON.stringify(c.where)} === "next" ? tgt.nextConnection
+        : ${JSON.stringify(c.where)} === "prev" ? tgt.previousConnection
+        : (tgt.getInput(${JSON.stringify(c.where)}) || {}).connection;
+      if (!conn) return null;
+      // Offset from the press point to the dragged block's own previous connection,
+      // so aiming at a connection is exact at any scale.
+      var fsvg = fws.getParentSvg().getBoundingClientRect();
+      var fcx = ScratchBlocks.utils.getRelativeXY(fws.getCanvas());
+      var fscale = fws.scale || 1;
+      var px = from.x, py = from.y;
+      if (b.previousConnection) {
+        px = fsvg.left + fcx.x + b.previousConnection.x_ * fscale;
+        py = fsvg.top + fcx.y + b.previousConnection.y_ * fscale;
+      }
+      var svg = WS.getParentSvg().getBoundingClientRect();
+      var cx = ScratchBlocks.utils.getRelativeXY(WS.getCanvas());
+      return {
+        from: from,
+        to: {
+          x: Math.round(svg.left + cx.x + conn.x_ * WS.scale + (px - from.x)),
+          y: Math.round(svg.top + cx.y + conn.y_ * WS.scale + (py - from.y)),
+        },
+      };
+    })()`);
+    if (!picked) { results.push({ name: c.name, ok: false, why: "could not set up the drop" }); continue; }
+
+    const before = await session.eval(`(function () {
+      // Screen widths, matching how the after state measures. b.width is in
+      // canvas units and is not comparable at any scale other than 1.
+      var o = { count: ScratchBlocks.getMainWorkspace().getAllBlocks(false).length, widths: {} };
+      ScratchBlocks.getMainWorkspace().getAllBlocks(false).forEach(function (b) {
+        o.widths[b.id] = Math.round(b.getSvgRoot().getBoundingClientRect().width);
+      });
+      return o;
+    })()`);
+
+    await session.page.send("Input.dispatchMouseEvent",
+      { type: "mousePressed", x: picked.from.x, y: picked.from.y, button: "left", clickCount: 1 });
+    for (let i = 1; i <= 14; i++) {
+      await session.page.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: Math.round(picked.from.x + (picked.to.x - picked.from.x) * i / 14),
+        y: Math.round(picked.from.y + (picked.to.y - picked.from.y) * i / 14),
+        button: "left", buttons: 1 });
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await session.page.send("Input.dispatchMouseEvent",
+      { type: "mouseReleased", x: picked.to.x, y: picked.to.y, button: "left", clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 700));
+
+    const after = await session.eval(`(function () {
+      var ws = ScratchBlocks.getMainWorkspace();
+      var beforeW = ${JSON.stringify(before.widths)};
+      var anchor = ws.getBlockById(${JSON.stringify(c.anchor)});
+      var top = anchor;
+      if (top) { while (top.getParent()) top = top.getParent(); }
+      var chain = [];
+      for (var b = top; b; b = b.getNextBlock(false)) chain.push(b);
+      var geo = chain.map(function (b) {
+        var g = b.getSvgRoot();
+        var r = g.getBoundingClientRect();
+        return { id: b.id, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width),
+          drawn: !(g.style.display === "none") &&
+                 !(b.svgPath_ && b.svgPath_.style.display === "none") };
+      });
+      var xs = [];
+      geo.forEach(function (g) { if (xs.indexOf(g.x) < 0) xs.push(g.x); });
+      var overlap = false;
+      for (var i = 1; i < geo.length; i++) if (geo[i].y < geo[i - 1].y + 8) overlap = true;
+      return {
+        count: ws.getAllBlocks(false).length,
+        xs: xs,
+        overlap: overlap,
+        drawn: geo.every(function (g) { return g.drawn; }),
+        widths: geo.map(function (g) { return g.w; }),
+        changed: geo.filter(function (g) {
+          return beforeW[g.id] !== undefined && beforeW[g.id] !== g.w;
+        }).length,
+      };
+    })()`);
+
+    const verdict = { name: c.name, ok: true, why: "" };
+    if (after.count <= before.count) { verdict.ok = false; verdict.why += " no block was added;"; }
+    if (after.xs.length > 1) { verdict.ok = false; verdict.why += " misaligned x=" + after.xs.join(",") + ";"; }
+    if (after.changed) { verdict.ok = false; verdict.why += " width changed for " + after.changed + " block(s);"; }
+    if (after.overlap) { verdict.ok = false; verdict.why += " blocks overlap;"; }
+    if (!after.drawn) { verdict.ok = false; verdict.why += " an on-screen block is hidden;"; }
+    verdict.detail = "x=" + after.xs.join("/") + " w=" + after.widths.join("/");
+    results.push(verdict);
+  }
+  return { ok: true, cases: results };
+}
+
+/**
  * The flyout's "Make a ..." buttons and the category label must render.
  *
  * Variables and My Blocks are the categories containing buttons, and they are the
@@ -1063,6 +1261,9 @@ async function runSuite(buildDir, label, outDir, only, verbose) {
       results.cullAfterInsert = await cullAfterInsert(session);
       results.substackInsert = await substackInsert(session);
     }
+    if (want("placement")) {
+      results.placementMatrix = await placementMatrix(session);
+    }
 
     // Screenshot for the record. Re-load a clean project first so the shot does
     // not depend on whatever the interaction tests left behind.
@@ -1137,6 +1338,21 @@ async function main() {
     }
   }
 
+  if (current.placementMatrix) {
+    const pm = current.placementMatrix;
+    if (!pm.ok) {
+      report("blocks place cleanly in every connection position", false, pm.error || "suite failed");
+    } else {
+      const bad = pm.cases.filter((c) => !c.ok);
+      report(
+        "blocks place cleanly in every connection position",
+        bad.length === 0,
+        bad.length
+          ? bad.map((c) => c.name + ":" + c.why).join(" ")
+          : pm.cases.length + " placements, all aligned"
+      );
+    }
+  }
   if (current.substackInsert) {
     const si = current.substackInsert;
     if (!si.ok) {

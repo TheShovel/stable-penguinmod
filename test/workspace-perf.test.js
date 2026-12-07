@@ -203,6 +203,37 @@ test("render propagation re-renders the owner of a statement input, and only tha
   );
 });
 
+// ── placement after a reparent ────────────────────────────────────────────
+// renderMoveConnections_ is what tightens a newly connected child into its parent
+// (nextConnection.tighten_()). A block dragged in from the flyout is already
+// rendered and already has a size, so its own render reports "no change" and the
+// conditional propagation skipped the parent: the block kept the position it was
+// dropped at, and because it was still registered as a child the parent's path
+// grew to cover the gap. Measured: a 101px block dropped under a stack at x=365
+// sat at x=448 and every ancestor path inflated to 184px.
+test("a reparent forces one full render of the parent", () => {
+  const source = read(bundlePath);
+
+  // setParent must flag the block it moves...
+  assert.ok(
+    source.includes("this._hwCache=null;this._pmReparented=!0;"),
+    "setParent must flag the reparent so the next render propagates"
+  );
+
+  // ...and render must consume the flag by re-rendering the parent.
+  assert.ok(
+    source.includes("||this._pmReparented){this._pmReparented=!1;"),
+    "render must treat a flagged reparent as a size change and re-render the parent"
+  );
+
+  // The flag must be cleared as it is consumed, or every later render of that block
+  // would keep forcing a full ancestor render.
+  const consume = source.indexOf("this._pmReparented=!1;");
+  const use = source.indexOf("||this._pmReparented){");
+  assert.notEqual(consume, -1, "the flag must be cleared when it is used");
+  assert.ok(use !== -1 && consume > use, "the flag must be cleared inside the branch that reads it");
+});
+
 // ── getHeightWidth memoisation ────────────────────────────────────────────
 // Minimal block model: `getNextBlock` walks a chain, `height`/`width` are the
 // block's own size. NOTCH_HEIGHT matches the bundle constant.

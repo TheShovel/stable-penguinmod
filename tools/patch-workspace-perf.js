@@ -123,10 +123,15 @@ const HEIGHT_WIDTH_NEW =
 
 // `setParent` runs on every connect/disconnect, for the block and each child,
 // so invalidating here covers every rewire that can change a cached subtree.
+//
+// It also flags the block itself, so its next render re-renders the parent even
+// when its own size did not change. A freshly connected child has to be tightened
+// into place by the parent's `renderMoveConnections_`; without that it keeps the
+// position it was dropped at.
 const SET_PARENT_OLD =
   "Blockly.BlockSvg.prototype.setParent=function(a){var b=this.parentBlock_;if(a!=b){Blockly.Field.startCache();";
 const SET_PARENT_NEW =
-  "Blockly.BlockSvg.prototype.setParent=function(a){var b=this.parentBlock_;if(a!=b){this._hwCache=null;Blockly.Field.startCache();";
+  "Blockly.BlockSvg.prototype.setParent=function(a){var b=this.parentBlock_;if(a!=b){this._hwCache=null;this._pmReparented=!0;Blockly.Field.startCache();";
 
 // ── 3c. Create the empty-input outline path only when it is shown ────────
 // Every value input allocates a `<path class="blocklyPath">` in `initSvg` via
@@ -289,8 +294,11 @@ function cullBlockContents(canvasXY, observer) {
         block = child.__blocklyBlock;
         h = (block && block.height) || 48;
         own = !(cy + h > minY && cy < maxY && cx < maxX);
-        // Back on screen: the group must be visible before its contents are
-        // re-evaluated, or a segment that was hidden last pass stays blank.
+
+        // Skipping whole off-screen segments was measured here and made the walk
+        // slower, not faster: recognising a segment costs more per block than
+        // visiting the nodes it would have saved (49 ms -> 53 ms per call on a
+        // 6 040-block workspace). Left as a plain walk.
         if (child.__cullHidden) {
           child.style.display = "";
           child.__cullHidden = false;
@@ -467,8 +475,18 @@ const RENDER_PROPAGATE_OLD =
 // NEXT_STATEMENT" alone matches every vertical link and would re-render the whole
 // stack (measured: 214 ms to render the deepest block). The connection has to be
 // compared against the parent's next connection to tell a substack apart.
+//
+// A third case: `renderMoveConnections_` is what tightens a newly connected child
+// into its parent (`nextConnection.tighten_()`). A block dragged in from the
+// flyout is already rendered and already has a size, so its own render reports "no
+// change" and the short-circuit skipped the parent - the block kept the position
+// it was dropped at and, because it was still registered as a child, the parent's
+// drawing then grew to cover it. Measured: dropping a 101px-wide block under a
+// stack at x=365 left it at x=448 with every ancestor path inflated to 184px.
+// `setParent` now flags the new parent, forcing one full render.
 const RENDER_PROPAGATE_NEW =
-  "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{" +
+  "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW||this._pmReparented){" +
+  "this._pmReparented=!1;_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{" +
   "var _pmC=this,_pmA=_pmP;" +
   "for(;_pmA;_pmC=_pmA,_pmA=_pmA.getParent()){" +
   "_pmA._hwCache=null;" +
@@ -539,11 +557,14 @@ const PATCHES = [
     name: "render propagation is conditional",
     from: RENDER_PROPAGATE_OLD,
     to: RENDER_PROPAGATE_NEW,
-    // The first version stopped at the first ancestor whose own size was
+    // The earlier versions stopped at the first ancestor whose own size was
     // unchanged, which left C-blocks drawn too short after a drop into their
-    // substack. Reversing it lets an already-patched bundle be upgraded.
-    previous:
+    // substack and left a freshly connected child at its drop position. Reversing
+    // either lets an already-patched bundle be upgraded.
+    previous: [
+      "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{var _pmC=this,_pmA=_pmP;for(;_pmA;_pmC=_pmA,_pmA=_pmA.getParent()){_pmA._hwCache=null;var _pmT=_pmC.previousConnection&&_pmC.previousConnection.targetConnection;if(_pmT&&_pmT.type===Blockly.NEXT_STATEMENT&&_pmT!==_pmA.nextConnection){_pmA.render();break}}if(!_pmA)Blockly.resizeSvgContents(this.workspace)}}",
       "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{var _pmC=this,_pmA=_pmP;for(;_pmA;_pmC=_pmA,_pmA=_pmA.getParent()){_pmA._hwCache=null;var _pmT=_pmC.previousConnection&&_pmC.previousConnection.targetConnection;if(_pmT&&_pmT.type===Blockly.NEXT_STATEMENT){_pmA.render();break}}if(!_pmA)Blockly.resizeSvgContents(this.workspace)}}",
+    ],
   },
   {
     name: "clear() resizes once, not once per block",
@@ -576,7 +597,16 @@ const PATCHES = [
     previous:
       "Blockly.BlockSvg.prototype.getHeightWidth=function(){var c=this.getNextBlock();if(!c)return{height:this.height,width:this.width};var k=this._hwCache;if(k&&k.selfHeight===this.height&&k.selfWidth===this.width&&k.next===c)return k.value;var a=this.height,b=this.width,x=c.getHeightWidth();a+=x.height;a-=Blockly.BlockSvg.NOTCH_HEIGHT;b=Math.max(b,x.width);var v={height:a,width:b};this._hwCache={selfHeight:this.height,selfWidth:this.width,next:c,value:v};return v}",
   },
-  { name: "setParent invalidates stack height", from: SET_PARENT_OLD, to: SET_PARENT_NEW },
+  {
+    name: "setParent invalidates stack height and flags the reparent",
+    from: SET_PARENT_OLD,
+    to: SET_PARENT_NEW,
+    // The first version only cleared the height cache; it did not flag the block,
+    // so a freshly connected child was never tightened into place by its parent's
+    // render and stayed where it was dropped.
+    previous:
+      "Blockly.BlockSvg.prototype.setParent=function(a){var b=this.parentBlock_;if(a!=b){this._hwCache=null;Blockly.Field.startCache();",
+  },
   {
     name: "empty-input outline path is created lazily",
     from: INIT_OUTLINE_OLD,
@@ -895,9 +925,14 @@ function patchBundle(file) {
     // A patch may already be applied from an earlier version of this tool. If
     // the current output text is not what this version writes, reverse the old
     // form first so the anchor matches and the newer rewrite is installed.
-    if (patch.previous && source.includes(patch.previous) && !source.includes(patch.to)) {
-      source = source.replace(patch.previous, patch.from);
-      applied.push(`${patch.name} (upgraded)`);
+    // `previous` may be a list when a patch has been rewritten more than once.
+    if (patch.previous && !source.includes(patch.to)) {
+      for (const old of [].concat(patch.previous)) {
+        if (!source.includes(old)) continue;
+        source = source.replace(old, patch.from);
+        applied.push(`${patch.name} (upgraded)`);
+        break;
+      }
     }
     const result = replaceExactlyOnce(source, patch.from, patch.to, patch.name);
     source = result.source;

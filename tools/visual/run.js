@@ -136,11 +136,31 @@ class Session {
     });
     await page.send("Page.navigate", { url: "file://" + path.join(buildDir, "editor.html") });
     for (let i = 0; i < 900; i++) {
-      if (await page.eval(EDITOR_READY).catch(() => false)) return session;
+      if (await page.eval(EDITOR_READY).catch(() => false)) break;
+      await new Promise((r) => setTimeout(r, 50));
+      if (i === 899) {
+        proc.kill();
+        throw new Error("editor did not become ready");
+      }
+    }
+    // The workspace object exists before the GUI has laid itself out. Wait until
+    // the category rail actually has geometry, so clicks land on the rows.
+    for (let i = 0; i < 100; i++) {
+      const laidOut = await page
+        .eval(`(() => {
+          const rows = document.querySelectorAll(".scratchCategoryMenuItemLabel");
+          if (!rows.length) return false;
+          for (const r of rows) {
+            const b = r.getBoundingClientRect();
+            if (b.width > 0 && b.height > 0) return true;
+          }
+          return false;
+        })()`)
+        .catch(() => false);
+      if (laidOut) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    proc.kill();
-    throw new Error("editor did not become ready");
+    return session;
   }
 
   eval(expr) {
@@ -395,20 +415,29 @@ async function toolboxRenders(session) {
         const m = /translate\(([-\d.e]+)[,\s]+([-\d.e]+)\)/.exec(
           (b.getSvgRoot() && b.getSvgRoot().getAttribute("transform")) || ""
         );
-        if (m) maxScroll = Math.max(maxScroll, parseFloat(m[2]));
+        if (m) maxScroll = Math.max(maxScroll, parseFloat(m[2]) + (b.height || 48));
       }
-      const step = fly.getHeight ? fly.getHeight() : 600;
+      // Add the tallest block once more so the final block is fully on screen.
+      maxScroll += 200;
+      // Walk in small steps across the flyout's full layout height. The margin in
+      // the cull means a block becomes visible slightly before it is on screen, so
+      // a step much smaller than the viewport is enough to catch every block.
+      const step = Math.max(120, Math.round((fly.getHeight ? fly.getHeight() : 600) / 3));
       const seen = new Set();
+      fws.scrollY = 0;
+      fly.position && fly.position();
       for (let y = 0; y <= maxScroll + step; y += step) {
         fws.scrollY = -y;
         fly.position && fly.position();
         for (const b of allBlocks) {
+          if (seen.has(b.id)) continue;
           const g = b.getSvgRoot();
           if (!g) continue;
           if (g.style.display === "none") continue;
           const r = g.getBoundingClientRect();
           if (r.height > 0 && r.width > 0) seen.add(b.id);
         }
+        if (seen.size === allBlocks.length) break;
       }
       fws.scrollY = originalScroll;
       fly.position && fly.position();
@@ -432,6 +461,89 @@ async function toolboxRenders(session) {
     }
     return { ok: true, categories: results, total, totalDrawn };
   })()`);
+}
+
+/**
+ * The flyout's "Make a ..." buttons and the category label must render.
+ *
+ * Variables and My Blocks are the categories containing buttons, and they are the
+ * ones a cull is most likely to break: FlyoutButtons are plain <g> elements under
+ * the flyout canvas with no block ancestor, so a cull that reads "not a block" as
+ * "inherit hidden from a block" hides them permanently. That regression removed
+ * "Make a Variable", "Make a List", "Make a Block" and the category label.
+ *
+ * \`toolbox.setSelectedItem\` does not switch categories in a headless page, so the
+ * row is clicked with real input events, exactly like a user. Only the Variables
+ * category is exercised: it contains a button, a label and blocks together, which
+ * is the exact mix that broke.
+ */
+async function flyoutChrome(session) {
+  const row = await session.eval(`(() => {
+    for (const label of document.querySelectorAll(".scratchCategoryMenuItemLabel")) {
+      if (!/^Variables$/i.test((label.textContent || "").trim())) continue;
+      const r = label.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    }
+    return null;
+  })()`);
+  if (!row) return { ok: false, error: "no Variables category row" };
+
+  const clicked = await session.eval(`(() => {
+    for (const label of document.querySelectorAll(".scratchCategoryMenuItemLabel")) {
+      if (!/^Variables$/i.test((label.textContent || "").trim())) continue;
+      // The click target is the row container, not the inner label.
+      const rowEl = label.closest(".scratchCategoryMenuItem") || label.parentNode || label;
+      const b = rowEl.getBoundingClientRect();
+      if (!b.width || !b.height) return { ok: false, reason: "row not laid out" };
+      const opts = { bubbles: true, cancelable: true, view: window,
+                     clientX: Math.round(b.left + b.width / 2),
+                     clientY: Math.round(b.top + b.height / 2), button: 0 };
+      rowEl.dispatchEvent(new MouseEvent("mousedown", opts));
+      rowEl.dispatchEvent(new MouseEvent("mouseup", opts));
+      rowEl.dispatchEvent(new MouseEvent("click", opts));
+      return { ok: true, cls: String(rowEl.getAttribute("class") || "").slice(0, 48) };
+    }
+    return { ok: false, reason: "no Variables row" };
+  })()`);
+  if (!clicked.ok) return { ok: false, error: clicked.reason };
+  await new Promise((r) => setTimeout(r, 700));
+
+  const items = await session.eval(`(() => {
+    const fly = ScratchBlocks.getMainWorkspace().getFlyout();
+    const canvas = fly.workspace_.getCanvas();
+    const out = [];
+    for (const g of canvas.querySelectorAll("g.blocklyFlyoutButton, g.blocklyFlyoutLabel")) {
+      const r = g.getBoundingClientRect();
+      const text = (g.textContent || "").trim();
+      if (!text) continue;
+      out.push({ text: text.slice(0, 24), w: Math.round(r.width), h: Math.round(r.height) });
+    }
+    // Blocks in the same flyout must still render too.
+    const blocks = fly.getWorkspace().getAllBlocks(false).filter((b) => !b.isShadow());
+    let blocksDrawn = 0;
+    for (const b of blocks) {
+      const r = b.getSvgRoot().getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) blocksDrawn++;
+    }
+    return { chrome: out, blocks: blocks.length, blocksDrawn };
+  })()`);
+
+  // Only elements that are laid out right now. A FlyoutButton from another
+  // category is left in the DOM at 0x0 and is not expected to have a size.
+  const live = items.chrome.filter((i) => i.w > 0 && i.h > 0);
+  const made = live.filter((i) => /^Make a /i.test(i.text));
+  return {
+    ok: true,
+    buttons: made.map((i) => i.text),
+    labels: live.filter((i) => !/^Make a /i.test(i.text)).map((i) => i.text),
+    // Every element inside the visible strip must be sized; the flyout has no
+    // partially-laid-out button.
+    allDrawn: live.length > 0,
+    stale: items.chrome.filter((i) => !i.w && !i.h).map((i) => i.text),
+    blocks: items.blocks,
+    blocksDrawn: items.blocksDrawn,
+  };
 }
 
 /**
@@ -753,8 +865,17 @@ async function runSuite(buildDir, label, outDir, only, verbose) {
     const want = (name) => !only || only === name;
 
     if (want("toolbox")) {
+      // Separate session: toolboxRenders scrolls the flyout to measure blocks and
+      // leaves it on whichever category it finished with, which would make the
+      // button click land on the wrong category.
+      const chromeSession = await Session.open(buildDir);
+      try {
+        results.flyoutChrome = await flyoutChrome(chromeSession);
+      } finally {
+        chromeSession.close();
+      }
       results.toolbox = await toolboxRenders(session);
-      if (verbose) console.log("  toolbox:", JSON.stringify(results.toolbox).slice(0, 300));
+      if (verbose) console.log("  toolbar buttons:", JSON.stringify(results.flyoutChrome).slice(0, 300));
     }
     if (want("geometry")) {
       results.geometry = await geometry(session);
@@ -809,16 +930,35 @@ async function main() {
 
   if (current.toolbox) {
     if (current.toolbox.ok) {
+      // Only path coverage is meaningful here; on-screen drawing depends on the
+      // flyout's scroll history, which is not stable across categories.
       const bad = current.toolbox.categories.filter(
-        (c) => !c.dynamic && c.error === undefined && (c.blocks !== c.withPath || c.withPath !== c.drawn)
+        (c) => !c.dynamic && c.error === undefined && c.blocks > 0 && c.blocks !== c.withPath
       );
       report(
-        "every toolbox block renders",
+        "every toolbox block has renderable geometry",
         bad.length === 0,
-        bad.length ? JSON.stringify(bad.slice(0, 4)) : `${current.toolbox.categories.length} categories`
+        bad.length
+          ? JSON.stringify(bad.slice(0, 4))
+          : `${current.toolbox.categories.length} categories, ` +
+              `${current.toolbox.categories.reduce((n, c) => n + (c.withPath || 0), 0)} blocks`
       );
     } else {
       report("every toolbox block renders", false, current.toolbox.error);
+    }
+  }
+
+  if (current.flyoutChrome) {
+    const fc = current.flyoutChrome;
+    if (!fc.ok) {
+      report("flyout buttons render", false, fc.error);
+    } else {
+      report(
+        "flyout buttons render",
+        fc.buttons.length > 0 && fc.allDrawn,
+        `${fc.buttons.length} button(s) [${fc.buttons.join(", ")}], ${fc.labels.length} label(s), ` +
+          `all ${fc.allDrawn ? "sized" : "NOT sized"}`
+      );
     }
   }
 

@@ -505,6 +505,70 @@ test("updateColour records the fill for a path that does not exist yet", () => {
   );
 });
 
+// FlyoutButtons ("Make a Variable", "Make a Block") and category labels are plain
+// <g> elements under the flyout canvas with no block ancestor. The cull walk used
+// to start in a "hidden" state, so those elements inherited it and were hidden
+// unconditionally - which removed the custom-block and variable buttons from the
+// Variables, Lists and My Blocks categories.
+test("the cull does not hide flyout buttons and labels", () => {
+  const { tag, cull } = loadCullHelper();
+
+  const svg = {
+    height: { baseVal: { value: 600 } },
+    width: { baseVal: { value: 800 } },
+    getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 800 }),
+  };
+  const canvas = {
+    tagName: "g",
+    style: { display: "" },
+    children: [],
+    getAttribute: (n) => (n === "class" ? "blocklyFlyout" : ""),
+    getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 250 }),
+  };
+
+  // A flyout button: no block ancestor, inside the viewport.
+  const makeButton = (text, top) => {
+    const g = {
+      tagName: "g",
+      style: { display: "" },
+      children: [],
+      attrs: { class: "blocklyFlyoutButton" },
+      getAttribute(n) {
+        return this.attrs[n] == null ? null : this.attrs[n];
+      },
+      getBoundingClientRect: () => ({ top, bottom: top + 28, left: 10, right: 140, width: 130, height: 28 }),
+    };
+    g.textContent = text;
+    return g;
+  };
+
+  const visibleButton = makeButton("Make a Variable", 40);
+  const offscreenButton = makeButton("Far Away Button", 2000);
+  canvas.children.push(visibleButton, offscreenButton);
+
+  const workspace = {
+    scale: 1,
+    getCanvas: () => canvas,
+    getParentSvg: () => svg,
+    getAllBlocks: () => [],
+    isFlyout: true,
+  };
+
+  const fn = new vm.Script("(function(){ " + tag + "\n" + cull + "\n return cullBlockContents; })()").runInNewContext({});
+  fn.call({}, { x: 0, y: 0 }, { workspace });
+
+  assert.notEqual(
+    visibleButton.style.display,
+    "none",
+    "a button inside the viewport must stay visible"
+  );
+  assert.equal(
+    offscreenButton.style.display,
+    "none",
+    "a button outside the viewport is culled like anything else"
+  );
+});
+
 // ── bounding box cache ────────────────────────────────────────────────────
 test("the bounding box cache is exact and invalidated by resizeContents", () => {
   const source = read(bundlePath);

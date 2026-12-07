@@ -26023,7 +26023,7 @@ function cullBlockContents(canvasXY, observer) {
   var maxY = (viewH + margin - canvasXY.y) / scale;
   var maxX = (viewW + margin - canvasXY.x) / scale;
   var translateRe = /translate\s*\(\s*([-\d.e]+)[,\s]+([-\d.e]+)\s*\)/;
-  var stack = [[canvas, 0, 0, true]];
+  var stack = [[canvas, 0, 0, null]];
   var item, node, y, x, hideOwn, kids, i, child, m, cy, cx, cls, isBlock, own, block, h;
 
   while (stack.length) {
@@ -26049,6 +26049,22 @@ function cullBlockContents(canvasXY, observer) {
         block = child.__blocklyBlock;
         h = (block && block.height) || 48;
         own = !(cy + h > minY && cy < maxY && cx < maxX);
+      } else if (hideOwn === null) {
+        // Top level of the canvas: not inside any block, so it decides for
+        // itself. Flyout buttons and category labels live here; the initial
+        // state used to hide them unconditionally because it read as "inside an
+        // off-screen block".
+        var box = child.getBoundingClientRect ? child.getBoundingClientRect() : null;
+        if (box && (box.width || box.height)) {
+          var svgRect = svg.getBoundingClientRect();
+          own = !(
+            box.bottom > svgRect.top - margin &&
+            box.top < svgRect.bottom + margin &&
+            box.left < svgRect.right + margin
+          );
+        } else {
+          own = false;
+        }
       } else {
         own = hideOwn;
       }

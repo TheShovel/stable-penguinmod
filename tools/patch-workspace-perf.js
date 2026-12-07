@@ -451,8 +451,31 @@ const RENDER_BEFORE_COMPUTE_NEW =
 
 const RENDER_PROPAGATE_OLD =
   "!1!==a&&((a=this.getParent())?a.render(!0):Blockly.resizeSvgContents(this.workspace));";
+// Two things make an ancestor's drawing depend on this block:
+//   1. this block's own size changed, or
+//   2. the ancestor owns a statement input that contains us - a C-block draws its
+//      arms around the whole substack, so the substack's aggregate height is part
+//      of its path even though none of the blocks inside it changed size.
+// Stopping at (1) only left C-blocks drawn too short after a drop into the middle
+// of a substack: measured height stayed 232 when a full render gave 280, so the
+// inner blocks spilled out of the block until something forced a repaint.
+//
+// Ties run up the `next` chain cheaply (cache invalidation only) and re-render the
+// nearest statement-input owner, which then propagates normally.
+//
+// A parent's `nextConnection` also has type NEXT_STATEMENT, so "type is
+// NEXT_STATEMENT" alone matches every vertical link and would re-render the whole
+// stack (measured: 214 ms to render the deepest block). The connection has to be
+// compared against the parent's next connection to tell a substack apart.
 const RENDER_PROPAGATE_NEW =
-  "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{for(var _pmQ=_pmP;_pmQ;_pmQ=_pmQ.getParent())_pmQ._hwCache=null;Blockly.resizeSvgContents(this.workspace)}}";
+  "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{" +
+  "var _pmC=this,_pmA=_pmP;" +
+  "for(;_pmA;_pmC=_pmA,_pmA=_pmA.getParent()){" +
+  "_pmA._hwCache=null;" +
+  "var _pmT=_pmC.previousConnection&&_pmC.previousConnection.targetConnection;" +
+  "if(_pmT&&_pmT.type===Blockly.NEXT_STATEMENT&&_pmT!==_pmA.nextConnection){_pmA.render();break}" +
+  "}" +
+  "if(!_pmA)Blockly.resizeSvgContents(this.workspace)}}";
 
 // `renderDraw_` is what clears the block's own aggregate cache, so it is also the
 // point where the workspace bounding box becomes stale. The memoised
@@ -516,6 +539,11 @@ const PATCHES = [
     name: "render propagation is conditional",
     from: RENDER_PROPAGATE_OLD,
     to: RENDER_PROPAGATE_NEW,
+    // The first version stopped at the first ancestor whose own size was
+    // unchanged, which left C-blocks drawn too short after a drop into their
+    // substack. Reversing it lets an already-patched bundle be upgraded.
+    previous:
+      "if(!1!==a){var _pmP=this.getParent();if(this.height!==_pmH||this.width!==_pmW){_pmP?_pmP.render(!0):Blockly.resizeSvgContents(this.workspace)}else{var _pmC=this,_pmA=_pmP;for(;_pmA;_pmC=_pmA,_pmA=_pmA.getParent()){_pmA._hwCache=null;var _pmT=_pmC.previousConnection&&_pmC.previousConnection.targetConnection;if(_pmT&&_pmT.type===Blockly.NEXT_STATEMENT){_pmA.render();break}}if(!_pmA)Blockly.resizeSvgContents(this.workspace)}}",
   },
   {
     name: "clear() resizes once, not once per block",

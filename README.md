@@ -251,6 +251,55 @@ step goes from 191 ms to 0.14 ms and `workspace.render` from 199 ms to 0.8 ms.
 `clear` is dominated by tearing down the SVG nodes and is left as it was apart
 from the redundant resizes.
 
+### Rendering a block re-rendered its whole thread
+
+`BlockSvg.render` ends by re-rendering its parent, which re-renders *its* parent,
+all the way to the top of the stack. Rendering any one block therefore cost
+O(depth): dropping into a long thread meant thousands of path rebuilds. On a
+750-deep stack, rendering the deepest block took **186 ms**.
+
+A block's own drawn path only depends on its own rows, so the walk now stops as
+soon as a block's own `height`/`width` come out of the render unchanged. It still
+clears the ancestors' memoised height aggregates, because a vertical insertion
+changes the stack's total height without changing any ancestor's own size.
+
+The exception is a C-block (repeat/if/forever): its arms are drawn around the whole
+substack, so the substack's total height *is* part of its path. Stopping at an
+unchanged own size left it too short after a drop into its body - measured height
+232 against 280 for a full repaint, with the inner blocks spilling out until
+something forced a refresh. The walk therefore continues to the nearest ancestor
+that owns a statement input and re-renders that one.
+
+A parent's `nextConnection` also has type `NEXT_STATEMENT`, so "type is
+`NEXT_STATEMENT`" alone matches every vertical link and re-renders the entire stack
+again (214 ms). The connection is compared against the parent's next connection to
+tell a substack from a plain link.
+
+| Operation | Before | After | Result |
+| --- | --- | --- | --- |
+| Render the deepest block of a 750-deep stack | 185.7 ms | 0.69 ms | 99% |
+| Insert into the middle of that stack | 920.3 ms | 8.8 ms | 99% |
+| Scroll frame average, 3 000 blocks | 46.2 ms | 39.6 ms | 14% |
+
+### Things measured and reverted
+
+Kept honest by measuring rather than assuming:
+
+- **Hiding block text below 0.5 zoom** (level of detail): 130.4 ms vs 126.3 ms per
+  scroll frame at 0.4x - no benefit, so it was removed rather than kept.
+- **Short-circuiting whole off-screen stack segments in the cull** made the zoom
+  step regress from 2.2 ms to 123 ms, because it called `getHeightWidth()` per
+  block inside the walk.
+- **Caching each block's offset relative to its parent**: `setParent` can leave an
+  absolute transform on a reparented block, so the cached "local" offset was no
+  longer local and got counted twice. Blocks at y 588 reported y 1128 and were
+  culled while visible - the whole tail of a stack vanished on drop.
+- **Detaching off-screen subtrees** from the DOM instead of `display: none`:
+  2 020 -> 877 ms in isolation, but 1 262 vs 1 045 ms in the real path, because
+  `setParent` calls `getRelativeToSurfaceXY()` immediately afterwards and forces
+  layout anyway.
+
+
 ### The editor's own scroll listener
 
 Fixing Blockly was only half of it. The GUI registers

@@ -174,8 +174,32 @@ test("render propagation still reaches ancestors when a block changes size", () 
   // because a pure vertical insertion changes aggregate height without changing
   // any ancestor's own size.
   assert.ok(
-    source.includes("_pmQ._hwCache=null"),
+    source.includes("_pmA._hwCache=null"),
     "the short-circuit path must clear ancestor height caches"
+  );
+});
+
+test("render propagation re-renders the owner of a statement input, and only that", () => {
+  const source = read(bundlePath);
+
+  // A C-block draws its arms around the whole substack, so the substack's total
+  // height is part of the C-block's path even when no block inside it changed own
+  // size. Without this, dropping into a substack leaves the C-block too short
+  // (measured: height 232 where a full render gives 280) and the inner blocks
+  // spill out until something forces a repaint.
+  assert.ok(
+    source.includes("_pmA.render();break"),
+    "an ancestor owning a statement input must be re-rendered"
+  );
+
+  // A parent's nextConnection also has type NEXT_STATEMENT, so the type check
+  // alone matches every vertical link and re-renders the entire stack - measured
+  // 214 ms to render the deepest block of a 750-deep stack. The connection has to
+  // be excluded explicitly.
+  assert.ok(
+    source.includes("_pmT!==_pmA.nextConnection"),
+    "a plain next link must not trigger an ancestor re-render: the parent's " +
+      "nextConnection has type NEXT_STATEMENT too"
   );
 });
 

@@ -545,6 +545,94 @@ async function cullAfterInsert(session) {
 }
 
 /**
+ * Inserting into a C-block's substack must redraw the C-block.
+ *
+ * A C-block (repeat/if/forever) draws its arms around the whole substack, so the
+ * substack's total height is part of the block's own path even though none of the
+ * blocks inside it change size. Conditional render propagation that stopped at the
+ * first ancestor with an unchanged own size skipped the C-block entirely: measured
+ * height stayed 232 when a full render produced 280, and the inner blocks spilled
+ * out of the block until something forced a repaint.
+ *
+ * The reference is a forced full re-render of every block, which is exactly what
+ * the editor does when it "refreshes and looks right". Any block whose height or
+ * path differs from that reference was left stale.
+ */
+async function substackInsert(session) {
+  const built = await session.eval(`(() => {
+    const ws = ScratchBlocks.getMainWorkspace();
+    const wrap = '<value name="STEPS"><shadow type="math_number"><field name="NUM">10</field></shadow></value>';
+    const substack =
+      '<block type="motion_movesteps">' + wrap +
+        '<next><block type="motion_movesteps">' + wrap +
+          '<next><block type="motion_movesteps">' + wrap + '</block></next>' +
+        '</block></next>' +
+      '</block>';
+    const xml = ScratchBlocks.Xml.textToDom(
+      '<xml><block type="control_repeat">' +
+        '<value name="TIMES"><shadow type="math_number"><field name="NUM">10</field></shadow></value>' +
+        '<statement name="SUBSTACK">' + substack + '</statement>' +
+      '</block></xml>'
+    );
+    ScratchBlocks.Events.disable();
+    try {
+      const rep = ScratchBlocks.Xml.domToBlock(xml.firstChild, ws);
+      rep.moveBy(420, 220);
+      const top = rep.getInputTargetBlock("SUBSTACK");
+      const mid = top && top.getNextBlock();
+      if (!top || !mid) return { ok: false, error: "substack did not build" };
+      // Splice a block into the middle of the substack, as a drag-connect does.
+      const fresh = ScratchBlocks.Xml.domToBlock(
+        ScratchBlocks.Xml.textToDom(
+          '<xml><block type="motion_turnright"><value name="DEGREE">' +
+            '<shadow type="math_number"><field name="NUM">15</field></shadow></value></block></xml>'
+        ).firstChild,
+        ws
+      );
+      mid.previousConnection.disconnect();
+      top.nextConnection.connect(fresh.previousConnection);
+      fresh.nextConnection.connect(mid.previousConnection);
+      window.__pmRep = rep.id;
+    } finally {
+      ScratchBlocks.Events.enable();
+    }
+    return { ok: true };
+  })()`);
+  if (!built.ok) return built;
+
+  await new Promise((r) => setTimeout(r, 400));
+
+  const cmp = await session.eval(`(() => {
+    const ws = ScratchBlocks.getMainWorkspace();
+    const rep = ws.getBlockById(window.__pmRep);
+    if (!rep) return { ok: false, error: "control_repeat disappeared" };
+    const snap = () =>
+      ws.getAllBlocks(false).map((b) => ({
+        id: b.id,
+        type: b.type,
+        h: Math.round(b.height),
+        d: (b.svgPath_ && b.svgPath_.getAttribute("d")) || "",
+      }));
+    const before = snap();
+    // Reference: what a full repaint produces.
+    ws.getAllBlocks(false).forEach((b) => {
+      b.rendered = false;
+    });
+    ws.render();
+    const full = snap();
+    const stale = [];
+    for (let i = 0; i < before.length; i++) {
+      if (before[i].h !== full[i].h || before[i].d !== full[i].d) {
+        stale.push({ type: before[i].type, height: before[i].h, shouldBe: full[i].h });
+      }
+    }
+    return { ok: true, total: before.length, stale: stale.slice(0, 5) };
+  })()`);
+  if (!cmp.ok) return cmp;
+  return { ok: true, total: cmp.total, stale: cmp.stale };
+}
+
+/**
  * The flyout's "Make a ..." buttons and the category label must render.
  *
  * Variables and My Blocks are the categories containing buttons, and they are the
@@ -973,6 +1061,7 @@ async function runSuite(buildDir, label, outDir, only, verbose) {
     }
     if (want("insert")) {
       results.cullAfterInsert = await cullAfterInsert(session);
+      results.substackInsert = await substackInsert(session);
     }
 
     // Screenshot for the record. Re-load a clean project first so the shot does
@@ -1044,6 +1133,23 @@ async function main() {
           ? `${ci.bad.length} block(s) report a wrong position: ` +
             ci.bad.map((b) => `${b.type} got y=${b.got.y} expected y=${b.want.y}`).join("; ")
           : `${ci.total} blocks agree with the DOM`
+      );
+    }
+  }
+
+  if (current.substackInsert) {
+    const si = current.substackInsert;
+    if (!si.ok) {
+      report("inserting into a substack redraws the C-block", false, si.error);
+    } else {
+      report(
+        "inserting into a substack redraws the C-block",
+        si.stale.length === 0,
+        si.stale.length
+          ? si.stale
+              .map((x) => `${x.type} height ${x.height} should be ${x.shouldBe}`)
+              .join("; ")
+          : `${si.total} blocks match a full repaint`
       );
     }
   }

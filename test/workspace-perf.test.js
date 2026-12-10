@@ -549,9 +549,83 @@ test("renderInputShape_ only materialises the path for an empty input", () => {
   const source = read(bundlePath);
   const flat = source.replace(/\s+/g, " ");
   assert.ok(
-    flat.includes("a.connection.targetConnection?null:a.ensureOutlinePath()"),
+    flat.includes("a.connection.targetConnection?a.outlinePath:a.ensureOutlinePath()"),
     "the shape is only materialised when the input has no connected block"
   );
+});
+
+// Connecting a block disposes the input's shadow and renders the parent while the
+// input is momentarily empty, which materialises and shows the outline path. The
+// previous form passed `null` for a connected input, so the hide branch was dead
+// code and the empty-input placeholder stayed drawn behind the inserted block -
+// visible as an extra input slot around a dropped reporter.
+test("renderInputShape_ hides a materialised outline once the input is filled", () => {
+  const source = read(bundlePath);
+  const impl = new vm.Script(
+    methodExpression(source, "Blockly.BlockSvg.prototype.renderInputShape_=function")
+  ).runInNewContext({
+    Blockly: {
+      BlockSvg: {
+        INPUT_SHAPE_HEIGHT: 32,
+        getInputShapeInfo_: () => ({ path: "M0,0", width: 16, argType: "text" }),
+      },
+    },
+  });
+
+  const makePath = () => ({
+    attrs: {},
+    setAttribute(name, value) {
+      this.attrs[name] = value;
+    },
+  });
+
+  // A filled input with a materialised outline must hide it.
+  const filledPath = makePath();
+  const filled = {
+    connection: { targetConnection: {}, getOutputShape: () => 2 },
+    outlinePath: filledPath,
+    ensureOutlinePath() {
+      throw new Error("a filled input must not create an outline");
+    },
+  };
+  impl.call({ RTL: false }, filled, 10, 20);
+  assert.equal(
+    filledPath.attrs.style,
+    "visibility: hidden",
+    "the placeholder must be hidden when the input holds a block"
+  );
+
+  // A filled input that never had an outline stays lazy and does not throw.
+  let created = false;
+  impl.call(
+    { RTL: false },
+    {
+      connection: { targetConnection: {}, getOutputShape: () => 2 },
+      outlinePath: null,
+      ensureOutlinePath() {
+        created = true;
+        return null;
+      },
+    },
+    10,
+    20
+  );
+  assert.equal(created, false, "a filled input that never showed a placeholder creates nothing");
+
+  // An empty input still materialises and shows the placeholder.
+  const emptyPath = makePath();
+  impl.call(
+    { RTL: false },
+    {
+      connection: { targetConnection: null, getOutputShape: () => 2 },
+      outlinePath: null,
+      ensureOutlinePath: () => emptyPath,
+    },
+    10,
+    20
+  );
+  assert.equal(emptyPath.attrs.style, "visibility: visible", "an empty input shows its placeholder");
+  assert.equal(emptyPath.attrs.d, "M0,0", "the outline geometry is applied");
 });
 
 // The outline path is also written by BlockSvg.updateColour and by the

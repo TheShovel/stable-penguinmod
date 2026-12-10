@@ -165,9 +165,22 @@ const INIT_OUTLINE_NEW =
 // `renderInputShape_` is the only place that makes the outline visible, so it is
 // the one place that must materialise it. Hiding stays cheap: when the element
 // was never created there is nothing to hide.
+//
+// When the input is filled the existing path must still be hidden: connecting a
+// block renders the parent once while the input is momentarily empty (the shadow
+// is disposed before the block is connected), which materialises and shows the
+// outline. The replacement used to pass `null` when connected, so the hide branch
+// was dead code and that placeholder stayed visible behind the inserted block.
+// Reusing `a.outlinePath` keeps creation lazy (no path for an input that was never
+// empty) while hiding one that has already been created.
 const RENDER_INPUT_SHAPE_OLD =
   "Blockly.BlockSvg.prototype.renderInputShape_=function(a,b,c){var d=a.outlinePath;d&&(a.connection.targetConnection?d.setAttribute(\"style\",\"visibility: hidden\"):";
 const RENDER_INPUT_SHAPE_NEW =
+  "Blockly.BlockSvg.prototype.renderInputShape_=function(a,b,c){var d=a.connection.targetConnection?a.outlinePath:a.ensureOutlinePath();d&&(a.connection.targetConnection?d.setAttribute(\"style\",\"visibility: hidden\"):";
+// The earlier form passed `null` when the input was connected, so a materialised
+// placeholder was never hidden again. Reversing it lets an already-patched bundle
+// be upgraded.
+const RENDER_INPUT_SHAPE_PREVIOUS =
   "Blockly.BlockSvg.prototype.renderInputShape_=function(a,b,c){var d=a.connection.targetConnection?null:a.ensureOutlinePath();d&&(a.connection.targetConnection?d.setAttribute(\"style\",\"visibility: hidden\"):";
 
 // A re-render can change `height`/`width`, and `renderDraw_` writes the final
@@ -618,7 +631,14 @@ const PATCHES = [
     previous: "Blockly.Input.prototype.initOutlinePath=function(a){this.sourceBlock_.workspace.rendered&&this.type==Blockly.INPUT_VALUE&&(this._outlineParent=a,this._wantsOutline=!0)};Blockly.Input.prototype.ensureOutlinePath=function(){if(this.outlinePath||!this._wantsOutline)return this.outlinePath;var a=this._outlineParent;return a?(this.outlinePath=Blockly.utils.createSvgElement(\"path\",{\"class\":\"blocklyPath\",style:\"visibility: hidden\",d:\"\"},a),this.outlinePath):null}",
   },
   { name: "updateColour records the outline fill", from: UPDATE_COLOUR_OUTLINE_OLD, to: UPDATE_COLOUR_OUTLINE_NEW },
-  { name: "renderInputShape_ materialises the outline path", from: RENDER_INPUT_SHAPE_OLD, to: RENDER_INPUT_SHAPE_NEW },
+  {
+    name: "renderInputShape_ hides the outline of a filled input",
+    from: RENDER_INPUT_SHAPE_OLD,
+    to: RENDER_INPUT_SHAPE_NEW,
+    // The first form never hid a materialised outline once the input was filled,
+    // leaving the empty-input placeholder drawn behind an inserted block.
+    previous: RENDER_INPUT_SHAPE_PREVIOUS,
+  },
   // The bounding-box patch below appends to this text, so this patch's exact
   // output no longer exists once the whole list has run. Its effect does.
   {
